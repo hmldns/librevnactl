@@ -1,0 +1,12 @@
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+.ruff_cache/
+build/
+dist/
+*.egg-info/
+native/build/
+librevnactl/_librevna_math*.so
+captures/
+calibrations/

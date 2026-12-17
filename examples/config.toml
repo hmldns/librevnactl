@@ -1,0 +1,71 @@
+# ~/.config/librevnactl/config.toml (or passed via --config FILE)
+# All sections and keys are optional.
+#
+# By default, librevnactl automatically preserves all session settings (sweep,
+# loaded .cal/.calkit & enabled state, de-embedding, markers, acquisition state,
+# and TUI display/scales) in ~/.local/state/librevnactl/session.json and restores
+# them on plain startup unless overridden via CLI flags or --fresh.
+persist_state = true
+
+[web]
+enabled = true
+listen = "127.0.0.1"    # "0.0.0.0" shares the web UI on the LAN
+port = 8794
+require_token = false   # set true (or pass --web-token) to require access token auth
+
+[calibration]
+# Path to a LibreVNA format-3 .cal file (relative to this config file or absolute)
+# file = "calibrations/SOLT_12_5_60G-6_00G_501pt.cal"
+# calkit = "calkits/my-sma-kit.calkit"
+enabled = true
+# auto: use [sweep]/preset if specified, else adopt the .cal file's frequency span & points
+# always: always adopt the .cal file's frequency span & points
+# never: keep default or [sweep] range and interpolate/clamp
+adopt_sweep = "auto"
+
+[sweep]
+# Uncomment to override initial sweep (otherwise adopted from preloaded .cal or defaults)
+# start = "5.6G"
+# stop = "6.0G"
+# points = 501
+ifbw = "1k"
+power_dbm = -10.0
+ports = [1, 2]
+averaging = 1
+suppress_peaks = true
+harmonic = false
+ref_in = "internal"     # internal | external | auto
+ref_out = "off"         # off | 10M | 100M
+
+[deembedding]
+port1_delay = "0ps"
+port1_dc_loss_db = 0.0
+port1_loss_db = 0.0
+port1_ref_freq = "0"
+port2_delay = "0ps"
+port2_dc_loss_db = 0.0
+port2_loss_db = 0.0
+port2_ref_freq = "0"
+z0_ohm = 50.0
+
+[display]
+charts = ["s11_db", "s21_db"]
+auto_fit = true         # live per-chart Y auto-fit with anti-jitter hysteresis
+ref_db = 10.0
+range_db = 80.0
+threshold_db = -10.0
+peak_hold = false
+# preset = "antenna-5g8"
+
+# Saved presets (managed via TUI `P` -> `s`, Web UI Presets, or `librevnactl preset save`)
+# [presets.my-bench]
+# description = "5.8 GHz antenna tuning"
+# start = "5.6G"
+# stop = "6G"
+# points = 501
+# ifbw = "1k"
+# power_dbm = -10.0
+# ports = [1, 2]
+# charts = ["smith", "s11_db", "s21_db"]
+# cal = "/path/to/SOLT_12_5_60G-6_00G_501pt.cal"
+# cal_enabled = true

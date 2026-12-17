@@ -1,0 +1,10 @@
+# Optional systemd *user* unit: keeps a LibreVNA owner (and its web UI) running.
+[Unit]
+Description=LibreVNA owner service and web UI
+
+[Service]
+ExecStart=/home/%u/.local/bin/librevnactl --device 1-8 daemon run
+Restart=on-failure
+
+[Install]
+WantedBy=default.target

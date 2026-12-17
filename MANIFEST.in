@@ -1,0 +1,7 @@
+include LICENSE README.md PROTOCOL.md
+recursive-include native/include *.h
+recursive-include native/src *.h *.cpp
+recursive-include native/third_party *
+recursive-include librevnactl/data *.rules.in
+recursive-include librevnactl/web *
+recursive-include examples *
