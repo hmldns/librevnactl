@@ -1,0 +1,328 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>LibreVNA · librevnactl</title>
+<link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+<header id="top">
+  <div class="brand">librevnactl</div>
+  <div class="dev-info-wrap">
+    <button id="dev-info-btn" class="icon-btn" title="Device info" aria-haspopup="true" aria-expanded="false">ⓘ</button>
+    <div id="dev-popover" class="popover hidden" role="dialog" aria-label="Device info">
+      <div class="popover-title">Device Information</div>
+      <dl id="dev-details" class="kv-list"></dl>
+    </div>
+  </div>
+  <span id="conn" class="pill">connecting</span>
+  <button id="cal-pill" class="pill wait clickable" title="Open Calibration Manager (K)">CAL OFF</button>
+  <span id="hw-pill" class="muted small"></span>
+  <span id="rate" class="muted small"></span>
+  <div class="spacer"></div>
+  <button id="top-acq" title="Pause / resume sweeping (Space)">Pause</button>
+  <button id="top-cal-toggle" title="Toggle calibration ON / OFF (C)">Cal On/Off</button>
+  <button id="top-cal-mgr" class="primary" title="Open tabbed Calibration Manager (K)">Calibration <kbd>K</kbd></button>
+  <button id="toggle-controls" class="active" title="Toggle controls sidebar (b)">Controls <kbd>b</kbd></button>
+  <button id="toggle-activity" title="Toggle activity drawer (v)">Activity <kbd>v</kbd></button>
+  <button id="top-help" title="Keyboard &amp; chart interaction help (?)">?</button>
+  <div id="control"></div>
+</header>
+
+<main id="layout">
+  <aside id="panel">
+    <details open id="sec-sweep">
+      <summary>
+        <span>Sweep &amp; Regime</span>
+        <span id="sw-dirty-badge" class="badge-pill hidden">modified</span>
+      </summary>
+
+      <div class="field-group">
+        <div class="group-title">Frequency Range</div>
+        <label class="field-row"><span>Start <kbd>a</kbd></span><input id="sw-start" placeholder="5.6G" autocomplete="off"></label>
+        <label class="field-row"><span>Stop <kbd>z</kbd></span><input id="sw-stop" placeholder="6G" autocomplete="off"></label>
+        <label class="field-row"><span>Center <kbd>f</kbd></span><input id="sw-center" placeholder="5.8G" autocomplete="off"></label>
+        <label class="field-row"><span>Span <kbd>w</kbd></span><input id="sw-span" placeholder="400M" autocomplete="off"></label>
+        <p id="sw-range-msg" class="small muted"></p>
+      </div>
+
+      <div class="field-group">
+        <div class="group-title">Acquisition &amp; RF</div>
+        <label class="field-row"><span>Points <kbd>p</kbd></span><input id="sw-points" type="number" min="2" max="50000"></label>
+        <label class="field-row"><span>IFBW <kbd>r</kbd></span><input id="sw-ifbw" placeholder="1k" autocomplete="off"></label>
+        <label class="field-row"><span>Power <kbd>t</kbd></span><input id="sw-power" type="number" step="0.5" min="-40" max="0"></label>
+        <label class="field-row"><span>Avg <kbd>g</kbd></span><input id="sw-avg" type="number" min="1" max="64"></label>
+        <label class="field-row"><span>Ports <kbd>u</kbd></span><select id="sw-ports"><option value="1,2">1 + 2 (Full 2-port)</option><option value="1">Port 1 only</option><option value="2">Port 2 only</option></select></label>
+        <label class="field-row"><span>Ref In</span><select id="sw-refin"><option value="internal">Internal</option><option value="auto">Auto 10M</option><option value="external">External 10M</option></select></label>
+        <div class="row wrap tight-row">
+          <label class="inline"><input id="sw-log" type="checkbox"> Log sweep</label>
+          <label class="inline"><input id="sw-harm" type="checkbox"> Harmonic (&gt;6G)</label>
+        </div>
+      </div>
+
+      <div class="row">
+        <button id="sw-apply" class="grow" disabled>Applied ✓</button>
+        <button id="sw-revert" class="hidden" title="Revert unapplied edits">Revert</button>
+        <button id="acq-toggle" title="Pause / Resume (Space)">Pause</button>
+      </div>
+      <p id="sw-note" class="muted small"></p>
+    </details>
+
+    <details open id="sec-cal">
+      <summary>Calibration (Format-3 .cal)</summary>
+      <p id="cal-info" class="small"></p>
+      <div class="row wrap">
+        <button id="cal-open-mgr" class="primary grow">Manage / Load <kbd>K</kbd></button>
+        <button id="cal-toggle">On / Off <kbd>C</kbd></button>
+      </div>
+    </details>
+
+    <details id="sec-preset">
+      <summary>Presets <kbd>P</kbd></summary>
+      <div class="row"><select id="preset-select" class="grow"></select><button id="preset-apply">Apply</button></div>
+      <p id="preset-desc" class="muted small"></p>
+      <div class="row"><input id="preset-name" class="grow" placeholder="save current as preset"><button id="preset-save">Save</button></div>
+    </details>
+
+    <details id="sec-deembed">
+      <summary>De-embedding <kbd>D</kbd></summary>
+      <div class="field-group">
+        <label class="field-row"><span>P1 Delay</span><input id="de-p1-delay" placeholder="0ps"></label>
+        <label class="field-row"><span>P2 Delay</span><input id="de-p2-delay" placeholder="0ps"></label>
+        <label class="field-row"><span>Z0 (Ω)</span><input id="de-z0" type="number" step="1" min="1" max="1000"></label>
+      </div>
+      <div class="row wrap">
+        <button id="de-apply" class="primary">Apply</button>
+        <button id="de-auto1">Auto P1</button>
+        <button id="de-auto2">Auto P2</button>
+        <button id="de-reset">Reset</button>
+      </div>
+    </details>
+
+    <details open id="sec-memory">
+      <summary>Stored Traces</summary>
+      <div class="row"><input id="mem-name" class="grow" placeholder="baseline"><button id="mem-store" title="Store live trace (s)">Store</button></div>
+      <ul id="mem-list" class="plain"></ul>
+    </details>
+
+    <details open id="sec-export">
+      <summary>DUT &amp; Touchstone Export</summary>
+      <div class="field-group">
+        <label class="field-row"><span>DUT <kbd>N</kbd></span><input id="dut-name" placeholder="e.g. patch-5g8" maxlength="80" autocomplete="off"></label>
+        <p id="export-preview" class="muted small mono-wrap"></p>
+      </div>
+      <div class="row wrap">
+        <a id="export-s2p" class="button primary grow" href="/api/export?source=live&amp;ports=2">Live .s2p <kbd>e</kbd></a>
+        <a id="export-s1p" class="button" href="/api/export?source=live&amp;ports=1">Live .s1p</a>
+      </div>
+    </details>
+
+    <details id="sec-settings">
+      <summary>Settings</summary>
+      <div class="field-group">
+        <label class="field-row">
+          <span>Theme</span>
+          <select id="theme-select">
+            <option value="dark">Dark</option>
+            <option value="light">Light</option>
+            <option value="system">System</option>
+          </select>
+        </label>
+        <label class="field-row"><span>Your name</span><input id="actor" maxlength="64" autocomplete="off"></label>
+      </div>
+      <div class="field-group">
+        <div class="group-title">Connected Clients</div>
+        <div id="people" class="people-list"></div>
+      </div>
+    </details>
+  </aside>
+
+  <section id="workspace">
+    <nav id="chart-toolbar">
+      <div id="chart-toggles" class="bar-group"></div>
+      <div id="chart-actions" class="bar-group"></div>
+    </nav>
+    <div id="readout"></div>
+    <div id="grid"></div>
+  </section>
+
+  <aside id="activity-panel">
+    <h2>Activity</h2>
+    <ol id="activity" class="plain"></ol>
+  </aside>
+</main>
+
+<!-- TUI-style Quick Value Modal with k/M/G Instant Unit Keypad -->
+<div id="val-modal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="vm-title">
+  <div class="modal-box val-modal-box">
+    <div class="modal-head">
+      <h2 id="vm-title">Edit Value</h2>
+      <button id="vm-close">Cancel <kbd>Esc</kbd></button>
+    </div>
+    <p id="vm-hint" class="muted small"></p>
+    <input id="vm-input" class="vm-input" autocomplete="off">
+    <div id="vm-units" class="row wrap hidden"></div>
+    <div id="vm-error" class="small err-text"></div>
+    <div class="row">
+      <button id="vm-delete" class="danger hidden">Remove</button>
+      <div class="spacer"></div>
+      <button id="vm-cancel">Cancel</button>
+      <button id="vm-apply" class="primary">Apply <kbd>Enter</kbd></button>
+    </div>
+  </div>
+</div>
+
+<!-- Parallel Tabbed Calibration Management Modal (Default Tab: 1 Load) -->
+<div id="cal-modal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="cal-modal-title">
+  <div class="modal-box cal-modal-box">
+    <div class="modal-head">
+      <div>
+        <h2 id="cal-modal-title">Calibration Manager <span class="muted small">(LibreVNA format-3 .cal)</span></h2>
+        <div id="cm-status" class="small"></div>
+      </div>
+      <div class="row">
+        <button id="cm-toggle" title="Toggle calibration ON / OFF (t)">On/Off <kbd>t</kbd></button>
+        <button id="cm-clear" class="danger" title="Clear calibration &amp; standards (x)">Clear <kbd>x</kbd></button>
+        <button id="cm-close" title="Close (Esc)">Close <kbd>Esc</kbd></button>
+      </div>
+    </div>
+
+    <div class="tab-bar" role="tablist">
+      <button class="tab-btn active" data-tab="load" role="tab"><kbd>1</kbd> Load</button>
+      <button class="tab-btn" data-tab="calibrate" role="tab"><kbd>2</kbd> Calibrate</button>
+      <button class="tab-btn" data-tab="save" role="tab"><kbd>3</kbd> Save &amp; Kit</button>
+    </div>
+
+    <section class="tab-pane" data-pane="load">
+      <div class="row wrap modal-toolbar">
+        <label class="inline"><input id="cm-adopt" type="checkbox" checked> Adopt sweep grid on load <kbd>a</kbd></label>
+        <div class="spacer"></div>
+        <label class="button file-btn">Upload .cal <kbd>u</kbd><input id="cm-upload" type="file" accept=".cal,.json"></label>
+        <button id="cm-refresh">Refresh <kbd>r</kbd></button>
+      </div>
+      <ul id="cm-load-list" class="kbd-list" tabindex="0"></ul>
+      <div class="row wrap modal-footer-btns">
+        <button id="cm-load-btn" class="primary">Load Selected <kbd>Enter</kbd></button>
+        <button id="cm-delete-btn" class="danger">Delete from Library <kbd>d</kbd></button>
+      </div>
+    </section>
+
+    <section class="tab-pane hidden" data-pane="calibrate">
+      <ul id="cm-steps-list" class="kbd-list" tabindex="0"></ul>
+      <div class="row wrap modal-footer-btns">
+        <button id="cm-measure-btn" class="warn">Measure 3× <kbd>m</kbd></button>
+        <button id="cm-comp-solt" class="primary">SOLT 1+2 <kbd>s</kbd></button>
+        <button id="cm-comp-osl1">OSL P1 <kbd>o</kbd></button>
+        <button id="cm-comp-osl2">OSL P2 <kbd>O</kbd></button>
+        <button id="cm-comp-thru">Thru Norm <kbd>n</kbd></button>
+        <button id="cm-comp-trl">TRL 1+2 <kbd>T</kbd></button>
+      </div>
+      <div id="cm-demo-row" class="row wrap hidden">
+        <span class="muted small">Demo fixture:</span>
+        <button data-demo="dut">DUT</button>
+        <button data-demo="open">OPEN</button>
+        <button data-demo="short">SHORT</button>
+        <button data-demo="load">LOAD</button>
+        <button data-demo="thru">THRU</button>
+        <button data-demo="isolation">ISOLATION</button>
+      </div>
+    </section>
+
+    <section class="tab-pane hidden" data-pane="save">
+      <div id="cm-details" class="detail-box small"></div>
+      <div class="row">
+        <input id="cm-save-name" class="grow" placeholder="SOLT_12_5_60G-6_00G_501pt.cal">
+        <button id="cm-save-btn" class="primary">Save .cal <kbd>w</kbd></button>
+        <a class="button" href="/api/cal.cal">Download .cal</a>
+      </div>
+      <div class="subhead">Available Calibration Kits (.calkit)</div>
+      <ul id="cm-kit-list" class="kbd-list short" tabindex="0"></ul>
+      <div class="row modal-footer-btns">
+        <button id="cm-load-kit-btn" class="primary">Load Selected Kit <kbd>Enter</kbd></button>
+        <button id="cm-refresh-kit">Refresh <kbd>r</kbd></button>
+      </div>
+    </section>
+
+    <div id="cm-keybar" class="keybar"></div>
+    <div id="cm-msg" class="small"></div>
+  </div>
+</div>
+
+<!-- Keyboard-First Marker Setup Modal (Synced M1–M4 w/ TUI) -->
+<div id="marker-modal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="mm-title">
+  <div class="modal-box mkr-modal-box">
+    <div class="modal-head">
+      <div>
+        <h2 id="mm-title">Marker Setup <span class="muted small">(synced M1–M4 · Shift+1–4 sets freq directly)</span></h2>
+        <div id="mm-delta" class="small"></div>
+      </div>
+      <div class="row">
+        <button id="mm-clear-all" class="danger" title="Clear all markers (X)">Clear All <kbd>X</kbd></button>
+        <button id="mm-close" title="Close (Esc)">Close <kbd>Esc</kbd></button>
+      </div>
+    </div>
+    <ul id="mm-list" class="kbd-list short" tabindex="0"></ul>
+    <div class="row wrap modal-footer-btns">
+      <button id="mm-edit-btn" class="primary">Set Freq <kbd>Enter</kbd></button>
+      <button id="mm-best-btn">Best S11 <kbd>m</kbd></button>
+      <button id="mm-peak-btn">Peak S21 <kbd>n</kbd></button>
+      <button id="mm-center-btn">Center Sweep <kbd>c</kbd></button>
+      <button id="mm-del-btn" class="danger">Delete <kbd>d</kbd></button>
+    </div>
+    <div id="mm-keybar" class="keybar"></div>
+    <div id="mm-msg" class="small"></div>
+  </div>
+</div>
+
+<!-- Keyboard & Chart Interaction Help Modal -->
+<div id="help-modal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="help-title">
+  <div class="modal-box help-modal-box">
+    <div class="modal-head">
+      <h2 id="help-title">Web UI Controls &amp; TUI-Matched Hotkeys</h2>
+      <button id="help-close">Close <kbd>Esc</kbd></button>
+    </div>
+    <div class="help-grid">
+      <div>
+        <h3>Sweep &amp; Regime (TUI Hotkeys)</h3>
+        <ul class="help-list">
+          <li><kbd>Space</kbd> — pause / resume live sweeping</li>
+          <li><kbd>f</kbd> / <kbd>w</kbd> — Center / Span (<code>k</code>/<code>M</code>/<code>G</code> keypad)</li>
+          <li><kbd>a</kbd> / <kbd>z</kbd> — Start / Stop (<code>k</code>/<code>M</code>/<code>G</code> keypad)</li>
+          <li><kbd>r</kbd> / <kbd>t</kbd> — IF bandwidth / Power (dBm)</li>
+          <li><kbd>p</kbd> / <kbd>g</kbd> / <kbd>u</kbd> — Points / Averaging / Cycle ports</li>
+          <li><kbd>+</kbd> / <kbd>-</kbd> — zoom hardware sweep in / out around M1</li>
+          <li><kbd>h</kbd> / <kbd>l</kbd> — pan hardware sweep left / right 10%</li>
+          <li><kbd>←</kbd> / <kbd>→</kbd> (<kbd>Shift</kbd> ×10) — move active marker · <kbd>Enter</kbd> center on marker</li>
+          <li><kbd>M</kbd> / <kbd>Shift+1–4</kbd> — Marker Setup / set M1–M4 freq directly</li>
+          <li><kbd>x</kbd> / <kbd>X</kbd> — delete active marker / clear all markers</li>
+          <li><kbd>K</kbd> / <kbd>C</kbd> — Calibration Manager / toggle Cal ON-OFF</li>
+          <li><kbd>P</kbd> / <kbd>D</kbd> / <kbd>N</kbd> — Presets / De-embed / Set DUT name</li>
+          <li><kbd>s</kbd> / <kbd>e</kbd> — Store trace / Export .s2p (DUT + datetime + freq)</li>
+          <li><kbd>L</kbd> / <kbd>T</kbd> — Lock-unlock / Take control</li>
+        </ul>
+      </div>
+      <div>
+        <h3>Charts, Clipboard &amp; Mouse</h3>
+        <ul class="help-list">
+          <li><kbd>1</kbd>–<kbd>9</kbd> / <kbd>0</kbd> — toggle charts / default layout</li>
+          <li><kbd>F</kbd> / <kbd>A</kbd> / <kbd>V</kbd> — Auto-Fit / Fit &amp; Lock / Reset zoom &amp; scale</li>
+          <li><kbd>[</kbd> <kbd>]</kbd> / <kbd>{</kbd> <kbd>}</kbd> — shift dB ref ±10 dB / vertical range ±10 dB</li>
+          <li><kbd>H</kbd> / <kbd>c</kbd> — Hold overlay on-off / Clear hold</li>
+          <li><kbd>m</kbd> / <kbd>n</kbd> — jump active marker to best S11 / peak S21</li>
+          <li><kbd>b</kbd> / <kbd>v</kbd> / <kbd>Z</kbd> — toggle Controls / Activity / Maximize chart</li>
+          <li><kbd>y</kbd> (or <strong>Copy</strong> btn) — copy chart PNG to clipboard</li>
+          <li><strong>Click</strong> / <strong>Shift+Click</strong> — place active marker / place M2 · <strong>Click pill/readout</strong> edits freq</li>
+          <li><strong>Middle-click</strong> — auto-fit chart (<strong>DblClick</strong> resets zoom)</li>
+          <li><strong>Drag</strong> / <strong>Wheel</strong> — zoom X (<strong>Alt+Wheel</strong> Y, <strong>Shift+Drag</strong> pan)</li>
+        </ul>
+      </div>
+    </div>
+  </div>
+</div>
+
+<div id="toast" role="status" aria-live="polite"></div>
+<script src="/static/charts.js"></script>
+<script src="/static/app.js"></script>
+</body>
+</html>
