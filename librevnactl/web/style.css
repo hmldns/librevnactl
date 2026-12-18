@@ -459,15 +459,63 @@ ul.plain, ol.plain { list-style: none; padding: 0; margin: 6px 0 0; }
   background: var(--surface-0);
   border: 1px solid var(--accent);
   border-radius: 8px;
-  padding: 14px 16px;
-  width: min(860px, 96vw);
-  max-height: 90vh;
+  padding: 10px 14px;
+  width: min(820px, 95vw);
+  max-height: 88vh;
   display: flex;
   flex-direction: column;
-  gap: 8px;
+  gap: 6px;
   box-shadow: 0 18px 48px rgba(0, 0, 0, 0.55);
 }
-.cal-modal-box { width: min(860px, 96vw); height: min(560px, 86vh); }
+.cal-modal-box { width: min(820px, 95vw); height: min(520px, 88vh); }
+.lc-form {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  align-content: start;
+  gap: 6px 8px;
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  transition: opacity 0.15s ease;
+}
+.lc-form.locked { opacity: 0.5; pointer-events: none; }
+.lc-field {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  font-size: 11px;
+  color: var(--text-secondary);
+  min-width: 0;
+}
+.lc-field input, .lc-field select { width: 100%; }
+.lc-span-2 { grid-column: span 2; }
+.lc-span-4 { grid-column: 1 / -1; }
+.lc-progress {
+  position: relative;
+  height: 22px;
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  overflow: hidden;
+  display: flex;
+  align-items: center;
+  padding: 0 8px;
+  flex-shrink: 0;
+}
+.lc-progress.running { border-color: var(--accent); }
+.lc-progress.done { border-color: var(--ok); }
+.lc-progress.error { border-color: var(--critical); }
+.lc-progress-bar {
+  position: absolute;
+  left: 0; top: 0; bottom: 0;
+  width: 0%;
+  background: rgba(104, 219, 204, 0.25);
+  transition: width 0.2s ease;
+}
+.lc-progress.running .lc-progress-bar { background: rgba(237, 186, 104, 0.3); }
+.lc-progress.done .lc-progress-bar { background: rgba(104, 219, 204, 0.28); }
+.lc-progress.error .lc-progress-bar { background: rgba(239, 100, 100, 0.22); }
+#cm-lc-progress-text { position: relative; z-index: 1; font-family: ui-monospace, monospace; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .mkr-modal-box { width: min(760px, 96vw); max-height: 86vh; }
 .mkr-dot { display: inline-block; width: 6px; height: 6px; border-radius: 50%; margin-left: 3px; }
 #mm-list .name { flex: 0 0 34px; font-weight: 700; }

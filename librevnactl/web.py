@@ -20,6 +20,7 @@ from . import __version__, mathlib, touchstone
 from .control import WRITES
 from .errors import ControlError, control_error
 from .ipc import check_actor
+from .library import default_cal_filename
 
 COOKIE = "librevnactl_token"
 STATIC = {
@@ -212,6 +213,7 @@ class _Handler(BaseHTTPRequestHandler):
             "invalid_argument": 400, "confirm": 400, "refused": 403, "locked": 409,
             "not_found": 404, "no_data": 404, "exists": 409, "full": 409,
             "unauthorized": 401, "forbidden": 403, "disconnected": 503, "stopped": 503, "busy": 503,
+            "librecal_busy": 409, "librecal_permission": 403, "librecal_timeout": 504, "librecal_error": 502,
         }.get(error.code, 500)
         self._json(status, {"error": error.as_dict()})
 
@@ -274,9 +276,20 @@ class _Handler(BaseHTTPRequestHandler):
                 return self._export(query)
             if url.path == "/api/cal.cal":
                 res = self.app.hub.request("cal_export_json", actor=self._actor(query))
+                cal = self.app.store.calibration
+                cinfo = cal.get("info") or {}
+                s = self.app.store.settings
+                fname = default_cal_filename(
+                    cal.get("type") or "SOLT",
+                    cal.get("ports") or s.get("excited_ports") or [1, 2],
+                    cinfo.get("start_hz") if cinfo.get("start_hz") is not None else s.get("start_hz", 0),
+                    cinfo.get("stop_hz") if cinfo.get("stop_hz") is not None else s.get("stop_hz", 0),
+                    cinfo.get("points") or s.get("points", 501),
+                    setup_name=cal.get("setup") or "",
+                )
                 return self._send(
                     200, res["json"].encode("utf-8"), "application/json",
-                    {"Content-Disposition": 'attachment; filename="librevna.cal"'},
+                    {"Content-Disposition": f'attachment; filename="{fname}"'},
                 )
             self._send(404, b"not found", "text/plain")
         except Exception as exc:
@@ -300,7 +313,12 @@ class _Handler(BaseHTTPRequestHandler):
             params = body.get("params") or {}
             actor = check_actor(body.get("actor") or "web")
             lock = body.get("lock")
-            timeout = 120.0 if op in ("cal_measure", "deembed_autofit", "sweep") else 30.0
+            if op == "cal_librecal":
+                timeout = 3600.0
+            elif op in ("librecal_detect_ports", "cal_measure", "deembed_autofit", "sweep"):
+                timeout = 180.0
+            else:
+                timeout = 30.0
             res = self.app.hub.request(op, params, actor=actor, lock=lock, timeout=timeout)
             self._json(200, {"result": res})
         except Exception as exc:

@@ -178,7 +178,7 @@
   <div class="modal-box cal-modal-box">
     <div class="modal-head">
       <div>
-        <h2 id="cal-modal-title">Calibration Manager <span class="muted small">(LibreVNA format-3 .cal)</span></h2>
+        <h2 id="cal-modal-title">Calibration Manager <span class="muted small">(LibreVNA format-3 .cal · LibreCAL)</span></h2>
         <div id="cm-status" class="small"></div>
       </div>
       <div class="row">
@@ -190,8 +190,9 @@
 
     <div class="tab-bar" role="tablist">
       <button class="tab-btn active" data-tab="load" role="tab"><kbd>1</kbd> Load</button>
-      <button class="tab-btn" data-tab="calibrate" role="tab"><kbd>2</kbd> Calibrate</button>
-      <button class="tab-btn" data-tab="save" role="tab"><kbd>3</kbd> Save &amp; Kit</button>
+      <button class="tab-btn" data-tab="librecal" role="tab"><kbd>2</kbd> LibreCAL</button>
+      <button class="tab-btn" data-tab="calibrate" role="tab"><kbd>3</kbd> Manual</button>
+      <button class="tab-btn" data-tab="save" role="tab"><kbd>4</kbd> Save &amp; Kit</button>
     </div>
 
     <section class="tab-pane" data-pane="load">
@@ -208,7 +209,93 @@
       </div>
     </section>
 
+    <section class="tab-pane hidden" data-pane="librecal">
+      <div id="cm-lc-status" class="detail-box small">Checking LibreCAL status…</div>
+      <div id="cm-lc-progress-wrap" class="lc-progress">
+        <div id="cm-lc-progress-bar" class="lc-progress-bar"></div>
+        <span id="cm-lc-progress-text" class="small">IDLE · Press g or click Run Auto-Cal to calibrate</span>
+      </div>
+      <div id="cm-lc-form" class="lc-form">
+        <label class="lc-field lc-span-4">
+          <span>New calibration setup name <span id="cm-lc-preview" class="muted"></span></span>
+          <input id="cm-lc-setup" type="text" maxlength="120" placeholder="e.g. SMA coax 30cm (does not change current cal; spaces → _)">
+        </label>
+        <label class="lc-field">
+          <span>Start freq</span>
+          <input id="cm-lc-start" type="text" placeholder="5.6G" autocomplete="off">
+        </label>
+        <label class="lc-field">
+          <span>Stop freq</span>
+          <input id="cm-lc-stop" type="text" placeholder="6G" autocomplete="off">
+        </label>
+        <label class="lc-field">
+          <span>Points <span class="muted">(≤4501)</span></span>
+          <input id="cm-lc-points" type="text" placeholder="501" autocomplete="off">
+        </label>
+        <label class="lc-field">
+          <span>IFBW</span>
+          <input id="cm-lc-ifbw" type="text" placeholder="5k" autocomplete="off">
+        </label>
+        <label class="lc-field">
+          <span>VNA Port 1 →</span>
+          <select id="cm-lc-p1">
+            <option value="1" selected>LibreCAL P1</option>
+            <option value="2">LibreCAL P2</option>
+            <option value="3">LibreCAL P3</option>
+            <option value="4">LibreCAL P4</option>
+            <option value="auto">Auto-detect</option>
+            <option value="unused">Unused (1-port)</option>
+          </select>
+        </label>
+        <label class="lc-field">
+          <span>VNA Port 2 →</span>
+          <select id="cm-lc-p2">
+            <option value="1">LibreCAL P1</option>
+            <option value="2" selected>LibreCAL P2</option>
+            <option value="3">LibreCAL P3</option>
+            <option value="4">LibreCAL P4</option>
+            <option value="auto">Auto-detect</option>
+            <option value="unused">Unused (1-port)</option>
+          </select>
+        </label>
+        <label class="lc-field">
+          <span>Coefficients</span>
+          <select id="cm-lc-coeff">
+            <option value="FACTORY" selected>FACTORY</option>
+          </select>
+        </label>
+        <label class="lc-field">
+          <span>Sweeps / std</span>
+          <select id="cm-lc-sweeps">
+            <option value="1">1×</option>
+            <option value="3" selected>3×</option>
+            <option value="5">5×</option>
+            <option value="10">10×</option>
+          </select>
+        </label>
+      </div>
+      <div class="row wrap tight-row">
+        <label class="inline"><input id="cm-lc-save" type="checkbox" checked> Auto-save .cal</label>
+        <label class="inline"><input id="cm-lc-iso" type="checkbox"> 2-port isolation (LOAD)</label>
+        <label class="inline"><input id="cm-lc-unstable" type="checkbox"> Allow heating temp</label>
+      </div>
+      <div class="row wrap modal-footer-btns">
+        <button id="cm-lc-run" class="primary">Run Auto-Cal <kbd>g</kbd></button>
+        <button id="cm-lc-detect">Detect <kbd>D</kbd></button>
+        <button id="cm-lc-grid" title="Pull start/stop/points/IFBW from current UI sweep">UI Grid <kbd>u</kbd></button>
+        <button id="cm-lc-refresh">Refresh <kbd>r</kbd></button>
+        <div class="spacer"></div>
+        <span class="muted small">Verify:</span>
+        <button class="mini-btn" data-lc-std="LOAD" title="Switch connected LibreCAL ports to LOAD">LOAD</button>
+        <button class="mini-btn" data-lc-std="THROUGH" title="Switch connected LibreCAL ports to THROUGH">THRU</button>
+        <button class="mini-btn" data-lc-std="OPEN" title="Switch connected LibreCAL ports to OPEN">OPEN</button>
+        <button class="mini-btn" data-lc-std="SHORT" title="Switch connected LibreCAL ports to SHORT">SHORT</button>
+        <button class="mini-btn" data-lc-std="NONE" title="Reset all LibreCAL ports to NONE">OFF</button>
+      </div>
+    </section>
+
     <section class="tab-pane hidden" data-pane="calibrate">
+      <div id="cm-manual-grid" class="muted small"></div>
       <ul id="cm-steps-list" class="kbd-list" tabindex="0"></ul>
       <div class="row wrap modal-footer-btns">
         <button id="cm-measure-btn" class="warn">Measure 3× <kbd>m</kbd></button>
@@ -231,6 +318,10 @@
 
     <section class="tab-pane hidden" data-pane="save">
       <div id="cm-details" class="detail-box small"></div>
+      <div class="row">
+        <input id="cm-setup-name" class="grow" maxlength="120" placeholder="Rename current cal setup (saves metadata to .cal immediately)">
+        <button id="cm-setup-btn">Rename Setup <kbd>e</kbd></button>
+      </div>
       <div class="row">
         <input id="cm-save-name" class="grow" placeholder="SOLT_12_5_60G-6_00G_501pt.cal">
         <button id="cm-save-btn" class="primary">Save .cal <kbd>w</kbd></button>

@@ -2,19 +2,20 @@
 from __future__ import annotations
 
 import asyncio
+import json
 from pathlib import Path
 import time
 
 from librevnactl import render
 from librevnactl.config import AppConfig, SweepConfig, load_config
 from librevnactl.control import WRITES
-from librevnactl.demo import DemoLibreVNA
+from librevnactl.demo import DemoLibreVNA, make_demo_pair
 from librevnactl.hub import Hub
 from librevnactl.identity import Identity
 from librevnactl.ipc import Client, Endpoint, Service
-from librevnactl.library import Library
+from librevnactl.library import Library, embed_cal_metadata, extract_cal_metadata
 from librevnactl.session import SessionStore
-from librevnactl.tui import CalibrationScreen, HelpScreen, LibreVNAApp, MarkerScreen, PresetScreen, ValueScreen
+from librevnactl.tui import CalibrationScreen, HelpScreen, LibreVNAApp, MarkerScreen, PresetScreen, ValueScreen, parse_points
 from librevnactl.worker import DeviceWorker
 
 SAMPLE_CAL = Path(__file__).resolve().parent / "fixtures" / "sample_solt_5_60G-6_00G_501pt.cal"
@@ -110,8 +111,14 @@ def test_tui_pilot_keys_unit_tiles_and_cal_wizard(tmp_path: Path):
             await pilot.pause(0.2)
             assert client.request("cal_info")["enabled"] is True
 
-            # Switch to '2 Calibrate' tab via '2', clear ('x'), measure Open P1 via 'm' (auto-advances!)
+            # Switch to '2 LibreCAL' tab via '2', verify button fit
             await pilot.press("2")
+            assert app.screen.active_tab == "librecal"
+            for btn in app.screen.query("#pane-librecal Button"):
+                assert btn.region.right <= box.content_region.right, f"{btn.id} overflows #cal-box"
+
+            # Switch to '3 Manual' tab via '3', clear ('x'), measure Open P1 via 'm' (auto-advances!)
+            await pilot.press("3")
             assert app.screen.active_tab == "calibrate"
             await pilot.press("x")
             await pilot.pause(0.2)
@@ -121,9 +128,11 @@ def test_tui_pilot_keys_unit_tiles_and_cal_wizard(tmp_path: Path):
             assert len(cal_info["info"]["measurements"]) == 1
             assert cal_info["info"]["measurements"][0]["type"] == "Open"
 
-            # Switch to '3 Save & Kit' tab via '3', then Tab wraps back to 'load'
-            await pilot.press("3")
+            # Switch to '4 Save & Kit' tab via '4', verify button fit, then Tab wraps back to 'load'
+            await pilot.press("4")
             assert app.screen.active_tab == "save"
+            for btn in app.screen.query("#pane-save Button"):
+                assert btn.region.right <= box.content_region.right, f"{btn.id} overflows #cal-box"
             await pilot.press("tab")
             assert app.screen.active_tab == "load"
             await pilot.press("escape")
@@ -456,6 +465,159 @@ def test_tui_synced_markers_setup_shift_hotkeys_and_smith_panel(tmp_path: Path):
             await pilot.press("1")
             await pilot.pause(0.15)
             assert str(app.query_one("#markers-panel").styles.display) == "none"
+
+    try:
+        asyncio.run(_run())
+    finally:
+        worker.stop()
+        worker.join()
+        svc.close()
+
+
+def test_tui_pilot_librecal_auto_calibration_and_setup_name(tmp_path: Path):
+    vna_factory, cal_factory, cal_list_fn, _ = make_demo_pair(port_wiring={1: 1, 2: 2}, noise_std=0.0)
+    ident = Identity(location="demo", serial="DEMO-TUI-LC")
+    ep = Endpoint(ident, tmp_path)
+    lib = Library(tmp_path / "presets", tmp_path / "cals", tmp_path / "calkits")
+    cfg = AppConfig(sweep=SweepConfig(start_hz=1_000_000_000, stop_hz=6_000_000_000, points=31))
+    worker = DeviceWorker(
+        ident, app_config=cfg, factory=vna_factory,
+        librecal_factory=cal_factory, library=lib,
+    )
+    hub = Hub(
+        worker.store, lib, worker.submit,
+        pipeline=worker.pipeline,
+        librecal_factory=cal_factory, librecal_list_fn=cal_list_fn,
+    )
+    svc = Service(ep, hub, worker.store).start()
+    worker.start()
+
+    client = Client(ep, actor="tui-lc", writes=WRITES)
+    deadline = time.monotonic() + 5.0
+    while time.monotonic() < deadline:
+        if client.request("describe")["connection"]["state"] == "connected":
+            break
+        time.sleep(0.05)
+
+    # Pre-load a prior bare-ports calibration so we verify Tab 2 (New Cal) never mutates the loaded cal!
+    lib.calibrations_dir.mkdir(parents=True, exist_ok=True)
+    prior_cal = lib.calibrations_dir / "prior_bare_5_6G-6G.cal"
+    prior_cal.write_text(embed_cal_metadata(SAMPLE_CAL.read_text(encoding="utf-8"), setup="bare ports"), encoding="utf-8")
+    client.request("cal_load", {"path": str(prior_cal), "adopt_sweep": False})
+    assert client.request("cal_info")["setup"] == "bare ports"
+    assert parse_points("501") == 501
+    assert parse_points("2k") == 2000
+
+    async def _run():
+        app = LibreVNAApp(client, app_config=cfg, demo=True, save_dir=tmp_path / "caps")
+        async with app.run_test(size=(96, 30)) as pilot:
+            await pilot.pause(0.35)
+            await pilot.press("K")
+            await pilot.pause(0.25)
+            assert isinstance(app.screen, CalibrationScreen)
+
+            # Verify FIXED modal geometry plus horizontal & vertical fit across all 4 tabs on a compact 96x30 terminal
+            box = app.screen.query_one("#cal-box")
+            box_regions = set()
+            for tab_key, pane_sel, list_id in (
+                ("1", "#pane-load Button", "#cal-load-list"),
+                ("2", "#pane-librecal Button", "#cal-lc-opts"),
+                ("3", "#pane-calibrate Button", "#cal-steps"),
+                ("4", "#pane-save Button", "#cal-kit-list"),
+            ):
+                await pilot.press(tab_key)
+                await pilot.pause(0.1)
+                box_regions.add(box.region)
+                ol = app.screen.query_one(list_id)
+                assert ol.region.height >= 4, f"{list_id} too short on tab {tab_key}"
+                assert ol.region.bottom <= box.content_region.bottom, f"{list_id} clipped bottom on tab {tab_key}"
+                for btn in app.screen.query(f"#cal-tabs Button, #cal-global-row Button, {pane_sel}"):
+                    assert btn.region.right <= box.content_region.right, f"{btn.id} overflows right on tab {tab_key}"
+                    assert btn.region.bottom <= box.content_region.bottom, f"{btn.id} clipped bottom on tab {tab_key}"
+                for w_id in ("#cal-keys", "#cal-msg"):
+                    w = app.screen.query_one(w_id)
+                    assert w.region.bottom <= box.content_region.bottom, f"{w_id} clipped bottom on tab {tab_key}"
+            assert len(box_regions) == 1, f"#cal-box geometry jumped across tabs: {box_regions}"
+
+            # Verify literal hotkey brackets are NOT eaten by Rich markup & progress widget exists
+            assert app.screen.query_one("#btn-lc-run").label.plain == "[g] Auto-Cal"
+            assert app.screen.query_one("#btn-close").label.plain == "[q] Close"
+            assert app.screen.query_one("#cal-lc-progress") is not None
+
+            # Verify settings table & run button lock while busy
+            app.screen.busy = True
+            app.screen._sync_busy_ui()
+            assert app.screen.query_one("#cal-lc-opts").disabled is True
+            assert app.screen.query_one("#btn-lc-run").disabled is True
+            app.screen.busy = False
+            app.screen._sync_busy_ui()
+            assert app.screen.query_one("#cal-lc-opts").disabled is False
+            assert app.screen.query_one("#btn-lc-run").disabled is False
+
+            # Switch to Tab 2: LibreCAL
+            await pilot.press("2")
+            await pilot.pause(0.15)
+            assert app.screen.active_tab == "librecal"
+            assert app.screen.lc_status.get("connected") is True
+            assert "[e]" in app.screen.query_one("#cal-lc-opts").get_option_at_index(0).prompt.plain
+            # New cal grid initializes from main UI sweep (1G-6G, 31 pts), NOT the loaded 501-pt cal
+            assert app.screen.lc_start_hz == 1_000_000_000
+            assert app.screen.lc_stop_hz == 6_000_000_000
+            assert app.screen.lc_points == 31
+
+            # Set NEW calibration setup name via 'e' on Tab 2 -> must NOT change loaded bare-ports cal!
+            await pilot.press("e")
+            assert isinstance(app.screen, ValueScreen)
+            app.screen.query_one("#value").value = "bench blue coax"
+            await pilot.press("enter")
+            await pilot.pause(0.2)
+            assert isinstance(app.screen, CalibrationScreen)
+            assert app.screen.lc_setup == "bench blue coax"
+            assert client.request("cal_info")["setup"] == "bare ports"
+
+            # Edit new cal points right inside Tab 2 -> 41 pts
+            app.screen.lc_points = 41
+            app.screen._refresh_view()
+
+            # Auto-detect ports via 'D'
+            await pilot.press("D")
+            await pilot.pause(0.5)
+            assert app.screen.lc_port1 == 1 and app.screen.lc_port2 == 2
+
+            # Run full automated LibreCAL calibration via 'g' (with 1x sweeps for test speed)
+            app.screen.lc_sweeps = 1
+            await pilot.press("g")
+            for _ in range(30):
+                await pilot.pause(0.2)
+                if not app.screen.busy:
+                    break
+            assert not app.screen.busy
+            cinfo = client.request("cal_info")
+            assert cinfo["active"] is True and cinfo["enabled"] is True
+            assert cinfo["type"] == "SOLT"
+            assert cinfo["setup"] == "bench blue coax"
+            assert cinfo["info"]["points"] == 41
+            assert cinfo["source"] is not None
+            saved_path = Path(cinfo["source"])
+            assert saved_path.name.startswith("bench_blue_coax_SOLT_12_")
+            assert any(c["setup"] == "bench blue coax" for c in app.screen.cal_files)
+
+            # Switch to Tab 4 (Save & Kit) and rename current loaded calibration setup via 'e' -> saves metadata at once!
+            await pilot.press("4")
+            await pilot.pause(0.15)
+            assert app.screen.active_tab == "save"
+            await pilot.press("e")
+            assert isinstance(app.screen, ValueScreen)
+            app.screen.query_one("#value").value = "bench coax v2"
+            await pilot.press("enter")
+            await pilot.pause(0.3)
+            assert isinstance(app.screen, CalibrationScreen)
+            assert client.request("cal_info")["setup"] == "bench coax v2"
+            raw_saved = json.loads(saved_path.read_text(encoding="utf-8"))
+            assert extract_cal_metadata(raw_saved)[0] == "bench coax v2"
+            assert "bench blue coax" not in raw_saved["calkit"]["Description"]
+
+            await pilot.press("escape")
 
     try:
         asyncio.run(_run())

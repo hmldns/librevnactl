@@ -67,6 +67,7 @@
     calStepIdx: 0,
     calKitIdx: 0,
     calBusy: false,
+    lcStatus: null,
     markerModalOpen: false,
     markerModalIdx: 0,
     devInfoOpen: false,
@@ -529,11 +530,11 @@
       points: {
         title: "Sweep Points",
         value: String(s.points),
-        hint: "2..4501 hardware (>4501 auto-segmented up to 50000).",
+        hint: "2..4501 hardware (>4501 auto-segmented; e.g. 501 or 2k).",
         units: [],
         parse: (t) => {
-          const v = Number(t);
-          if (!Number.isInteger(v) || v < 2 || v > 50000) throw new Error("Enter integer 2..50000");
+          const v = parsePointsText(t);
+          if (v === null) throw new Error("Enter integer 2..50000 (e.g. 501 or 2k)");
           return v;
         },
         onApply: (v) => run("configure", { points: v }, `Points = ${v}`),
@@ -1318,6 +1319,7 @@
 
   function openCalModal(tab = "load") {
     app.calModalOpen = true;
+    syncLibreCalGridFromState();
     $("cal-modal").classList.remove("hidden");
     switchCalTab(tab);
     refreshCalLists(true);
@@ -1329,7 +1331,7 @@
   }
 
   function switchCalTab(tab) {
-    if (!["load", "calibrate", "save"].includes(tab)) return;
+    if (!["load", "librecal", "calibrate", "save"].includes(tab)) return;
     app.calTab = tab;
     for (const btn of document.querySelectorAll("#cal-modal .tab-btn")) {
       btn.classList.toggle("active", btn.dataset.tab === tab);
@@ -1339,17 +1341,53 @@
     }
     renderCalModal();
     if (tab === "load") $("cm-load-list").focus();
+    else if (tab === "librecal") { refreshLibreCalStatus(true); $("cm-lc-run").focus(); }
     else if (tab === "calibrate") $("cm-steps-list").focus();
     else $("cm-kit-list").focus();
   }
 
+  async function refreshLibreCalStatus(quiet = false) {
+    const res = await op("librecal_status", {}, { quiet: true }).catch(() => null);
+    if (res) {
+      app.lcStatus = res;
+      const sel = $("cm-lc-coeff");
+      const cur = sel.value || "FACTORY";
+      const sets = res.coeff_sets?.length ? res.coeff_sets : ["FACTORY"];
+      sel.replaceChildren(...sets.map((name) => {
+        const o = document.createElement("option");
+        o.value = name; o.textContent = name;
+        return o;
+      }));
+      sel.value = sets.includes(cur) ? cur : sets[0];
+    }
+    renderCalModal();
+    if (!quiet && res) {
+      if (res.connected) calMsg(`LibreCAL SN ${res.serial}: ${res.temperature_c.toFixed(1)}°C (${res.stabilized ? "STABLE" : "HEATING"}).`);
+      else if (res.error) calMsg(res.error.message, true);
+      else calMsg("No LibreCAL detected on USB.");
+    }
+  }
+
   async function refreshCalLists(quiet = false) {
-    const [cRes, kRes] = await Promise.all([
+    const [cRes, kRes, lcRes] = await Promise.all([
       op("cal_list", {}, { quiet: true }).catch(() => null),
       op("calkit_list", {}, { quiet: true }).catch(() => null),
+      op("librecal_status", {}, { quiet: true }).catch(() => null),
     ]);
     if (cRes) app.cals = cRes.calibrations || [];
     if (kRes) app.calkits = kRes.calkits || [];
+    if (lcRes) {
+      app.lcStatus = lcRes;
+      const sel = $("cm-lc-coeff");
+      const cur = sel.value || "FACTORY";
+      const sets = lcRes.coeff_sets?.length ? lcRes.coeff_sets : ["FACTORY"];
+      sel.replaceChildren(...sets.map((name) => {
+        const o = document.createElement("option");
+        o.value = name; o.textContent = name;
+        return o;
+      }));
+      sel.value = sets.includes(cur) ? cur : sets[0];
+    }
     const activeSrc = app.state?.calibration?.source;
     if (activeSrc && app.cals.length) {
       const idx = app.cals.findIndex((c) => c.path === activeSrc);
@@ -1359,7 +1397,199 @@
     app.calKitIdx = Math.max(0, Math.min(Math.max(0, app.calkits.length - 1), app.calKitIdx));
     renderCalModal();
     if (!quiet) calMsg(`Found ${app.cals.length} .cal file(s), ${app.calkits.length} .calkit file(s).`);
-    else calMsg(`Ready — ${app.cals.length} .cal file(s). Enter/l loads, 2 switches to Calibrate, 3 to Save & Kit.`);
+    else calMsg(`Ready — ${app.cals.length} .cal file(s). Enter/l loads · 2 LibreCAL · 3 Manual · 4 Save/Kit.`);
+  }
+
+  function sanitizeSetupName(raw) {
+    return String(raw || "").trim().replace(/[^A-Za-z0-9._-]+/g, "_").replace(/_+/g, "_").replace(/^[._-]+|[._-]+$/g, "").slice(0, 48);
+  }
+
+  function parsePointsText(raw) {
+    const clean = String(raw || "").trim().toLowerCase().replace(/[,_]/g, "");
+    if (!clean) return null;
+    const mult = clean.endsWith("k") ? 1000 : 1;
+    const num = Number(mult === 1000 ? clean.slice(0, -1) : clean);
+    if (!Number.isFinite(num)) return null;
+    const iv = Math.round(num * mult);
+    return (iv >= 2 && iv <= 50000) ? iv : null;
+  }
+
+  function syncLibreCalGridFromState() {
+    const s = app.state?.settings || {};
+    if (s.start_hz !== undefined) $("cm-lc-start").value = fmtCompactFreq(s.start_hz);
+    if (s.stop_hz !== undefined) $("cm-lc-stop").value = fmtCompactFreq(s.stop_hz);
+    if (s.points !== undefined) $("cm-lc-points").value = String(s.points);
+    if (s.ifbw_hz !== undefined) $("cm-lc-ifbw").value = fmtCompactFreq(s.ifbw_hz);
+    updateLibreCalPreview();
+  }
+
+  function updateLibreCalPreview() {
+    const p1 = $("cm-lc-p1").value;
+    const p2 = $("cm-lc-p2").value;
+    const ports = [];
+    if (p1 !== "unused") ports.push(1);
+    if (p2 !== "unused") ports.push(2);
+    const calType = ports.length === 2 ? "SOLT" : "OSL";
+    const s = app.state?.settings || {};
+    const f0 = parseFreq($("cm-lc-start").value) ?? s.start_hz ?? 1e5;
+    const f1 = parseFreq($("cm-lc-stop").value) ?? s.stop_hz ?? 6e9;
+    const pts = parsePointsText($("cm-lc-points").value) ?? s.points ?? 501;
+    const fname = defaultCalFileName(
+      { type: calType, ports: ports.length ? ports : [1, 2], setup: $("cm-lc-setup").value, info: { start_hz: f0, stop_hz: f1, points: pts } },
+      s,
+    );
+    const warn = pts > 4501 ? " ⚠ >4501 segmented" : "";
+    $("cm-lc-preview").textContent = `→ ${fname}${warn}`;
+  }
+
+  function defaultCalFileName(cal, s) {
+    const cinfo = cal.info || {};
+    const ports = (cal.ports?.length ? cal.ports : (s.excited_ports || [1, 2])).join("");
+    const f0 = fmtFreq(cinfo.start_hz ?? s.start_hz ?? 0, 2).replace(/\s+/g, "").replace(".", "_");
+    const f1 = fmtFreq(cinfo.stop_hz ?? s.stop_hz ?? 0, 2).replace(/\s+/g, "").replace(".", "_");
+    const pts = cinfo.points || s.points || 501;
+    const base = `${cal.type || "SOLT"}_${ports}_${f0}-${f1}_${pts}pt.cal`;
+    const slug = sanitizeSetupName(cal.setup || "");
+    return slug ? `${slug}_${base}` : base;
+  }
+
+  async function commitCalSetup(text) {
+    const val = (text ?? "").trim();
+    const ok = await runCalOp(
+      "cal_setup",
+      { setup: val, save_file: true },
+      val ? `Renamed current calibration setup → "${val}" (metadata saved).` : "Cleared current calibration setup name.",
+      { refresh: true },
+    );
+    if (ok) {
+      $("cm-save-name").value = "";
+      renderCalModal();
+    }
+    return ok;
+  }
+
+  function parsePortSelect(val) {
+    if (val === "auto" || val === "unused") return val;
+    return Number(val);
+  }
+
+  async function detectLibreCalPorts() {
+    if (app.calBusy) return;
+    app.calBusy = true;
+    calMsg("Auto-detecting LibreCAL port wiring…");
+    try {
+      const res = await op("librecal_detect_ports", {}, { quiet: true });
+      if (res) {
+        $("cm-lc-p1").value = String(res.port1);
+        $("cm-lc-p2").value = String(res.port2);
+        updateLibreCalPreview();
+        const msg = `Detected: VNA P1 → ${res.port1}, VNA P2 → ${res.port2}.`;
+        calMsg(msg);
+        toast(msg);
+      }
+    } catch (err) {
+      calMsg(err.message, true);
+      toast(`detect: ${err.message}`, true);
+    } finally {
+      app.calBusy = false;
+    }
+  }
+
+  async function runLibreCalAuto() {
+    if (app.calBusy) return;
+    const f0 = parseFreq($("cm-lc-start").value);
+    const f1 = parseFreq($("cm-lc-stop").value);
+    const pts = parsePointsText($("cm-lc-points").value);
+    const ifbw = parseFreq($("cm-lc-ifbw").value);
+    if (f0 === null || f1 === null || !(f0 < f1)) {
+      calMsg("Enter valid Start < Stop frequencies for calibration.", true);
+      return;
+    }
+    if (pts === null) {
+      calMsg("Enter valid calibration points (2..50000, <=4501 single hardware sweep).", true);
+      return;
+    }
+    if (ifbw === null) {
+      calMsg("Enter a valid IFBW (e.g. 1k or 5k).", true);
+      return;
+    }
+    app.calBusy = true;
+    app.lcLastState = "";
+    app.lcLastError = "";
+    renderCalModal();
+    const setupVal = $("cm-lc-setup").value.trim();
+    const params = {
+      start: f0,
+      stop: f1,
+      points: pts,
+      ifbw,
+      port1: parsePortSelect($("cm-lc-p1").value),
+      port2: parsePortSelect($("cm-lc-p2").value),
+      coeff_set: $("cm-lc-coeff").value || "FACTORY",
+      sweeps: Number($("cm-lc-sweeps").value || 3),
+      setup: setupVal,
+      include_isolation: $("cm-lc-iso").checked,
+      save: $("cm-lc-save").checked,
+      allow_unstable_temp: $("cm-lc-unstable").checked,
+      replace: true,
+    };
+    calMsg("Running automatic LibreCAL calibration…");
+    try {
+      const res = await op("cal_librecal", params, { quiet: true });
+      await refreshCalLists(true);
+      const saved = res?.saved ? `Saved ${res.saved.split("/").pop()}` : "Active in memory";
+      app.lcLastState = saved;
+      const msg = `LibreCAL auto-calibration complete & active! ${saved}.`;
+      calMsg(msg);
+      toast(msg);
+    } catch (err) {
+      app.lcLastError = err.message;
+      calMsg(err.message, true);
+      toast(`LibreCAL: ${err.message}`, true);
+    } finally {
+      app.calBusy = false;
+      renderCalModal();
+    }
+  }
+
+  async function switchLibreCalVerify(std) {
+    if (app.calBusy) return;
+    const p1 = parsePortSelect($("cm-lc-p1").value);
+    const p2 = parsePortSelect($("cm-lc-p2").value);
+    if (std === "NONE") {
+      await runCalOp("librecal_port", { reset: true }, "LibreCAL ports reset to NONE.");
+      await refreshLibreCalStatus(true);
+      return;
+    }
+    if (std === "THROUGH") {
+      if (typeof p1 !== "number" || typeof p2 !== "number" || p1 === p2) {
+        calMsg("Select two distinct LibreCAL ports for THROUGH.", true);
+        return;
+      }
+      await runCalOp("librecal_port", { port: p1, standard: "THROUGH", dest: p2 }, `LibreCAL P${p1}↔P${p2} → THROUGH.`);
+      await refreshLibreCalStatus(true);
+      return;
+    }
+    const targets = [p1, p2].filter((p) => typeof p === "number");
+    if (!targets.length) {
+      calMsg("Select at least one LibreCAL port first.", true);
+      return;
+    }
+    app.calBusy = true;
+    try {
+      for (const p of targets) {
+        await op("librecal_port", { port: p, standard: std }, { quiet: true });
+      }
+      const msg = `LibreCAL P${targets.join(",P")} → ${std}.`;
+      calMsg(msg);
+      toast(msg);
+      await refreshLibreCalStatus(true);
+    } catch (err) {
+      calMsg(err.message, true);
+      toast(err.message, true);
+    } finally {
+      app.calBusy = false;
+    }
   }
 
   async function runCalOp(name, params, okMsg, { refresh = false } = {}) {
@@ -1388,20 +1618,23 @@
     const cinfo = cal.info || {};
     const calkit = cinfo.calkit || {};
     const activeSrc = cal.source || "";
+    const setupName = cal.setup || "";
     const statusParts = [
-      `CAL ${cal.enabled ? "ON" : "OFF"}`,
+      `Active cal: ${cal.enabled ? "ON" : "OFF"}`,
       `${cal.type || "None"} [${(cal.ports || []).join(",")}]`,
       (cal.interpolation || "none").toUpperCase(),
     ];
     if (cinfo.start_hz !== undefined && cinfo.start_hz !== null) {
       statusParts.push(`${fmtFreq(cinfo.start_hz, 2)}–${fmtFreq(cinfo.stop_hz, 2)} (${cinfo.points || 0} pts)`);
     }
+    if (setupName) statusParts.push(`Setup: ${setupName}`);
     if (activeSrc) statusParts.push(`File: ${activeSrc.split("/").pop()}`);
     $("cm-status").textContent = statusParts.join("  ·  ");
 
+    // Tab 1: Load list
     const loadList = $("cm-load-list");
     if (!app.cals.length) {
-      loadList.replaceChildren(el("li", "empty", "No .cal files found in library or ./calibrations — Upload a .cal (u) or press 2 to Calibrate."));
+      loadList.replaceChildren(el("li", "empty", "No .cal files found in library or ./calibrations — Upload (u), 2 LibreCAL, or 3 Manual."));
     } else {
       app.calLoadIdx = Math.max(0, Math.min(app.cals.length - 1, app.calLoadIdx));
       loadList.replaceChildren(...app.cals.map((c, idx) => {
@@ -1409,11 +1642,13 @@
         const li = el("li", `${idx === app.calLoadIdx ? "selected" : ""} ${isCur ? "active-cal" : ""}`);
         const rng = (c.start_hz != null && c.stop_hz != null) ? `${fmtFreq(c.start_hz, 2)}–${fmtFreq(c.stop_hz, 2)}` : "?";
         const ports = (c.ports || []).join(",");
-        const loc = c.in_library ? "lib" : "dir";
+        const isEcal = String(c.calkit_manufacturer || "").startsWith("LibreCAL");
+        const tag = isEcal ? "eCal" : (c.in_library ? "lib" : "dir");
+        const label = c.setup ? `${c.name}.cal (${c.setup})` : `${c.name}.cal`;
         li.append(
           el("span", "badge", isCur ? "★" : " "),
-          el("span", "name", `${c.name}.cal`),
-          el("span", "meta", `${c.type || "?"}[${ports}]  ${rng}  ${c.points || 0}pt  [${loc}]`),
+          el("span", "name", label),
+          el("span", "meta", `${c.type || "?"}[${ports}]  ${rng}  ${c.points || 0}pt  [${tag}]`),
         );
         li.onclick = () => { app.calLoadIdx = idx; renderCalModal(); loadList.focus(); };
         li.ondblclick = () => { app.calLoadIdx = idx; loadSelectedCal(); };
@@ -1422,6 +1657,59 @@
       loadList.children[app.calLoadIdx]?.scrollIntoView({ block: "nearest" });
     }
 
+    // Tab 2: LibreCAL status + live progress
+    const lc = app.lcStatus;
+    const lcBox = $("cm-lc-status");
+    if (!lc) {
+      lcBox.textContent = "Checking LibreCAL status…";
+    } else if (lc.connected) {
+      const pStates = Object.entries(lc.port_states || {}).map(([p, st]) => `P${p}:${st}`).join("  ");
+      lcBox.textContent =
+        `LibreCAL ${lc.stabilized ? "READY (STABLE)" : "HEATING UP"}  ·  SN ${lc.serial}  ·  FW ${lc.firmware}  ·  via ${lc.transport}\n` +
+        `Temperature: ${Number(lc.temperature_c).toFixed(1)} °C  ·  Heater: ${Number(lc.heater_power_w).toFixed(2)} W  ·  Ports: ${pStates}` +
+        (lc.factory_delay_warning ? "\nWarning: Early-batch serial (check factory THRU coefficients)." : "");
+    } else if (lc.detected) {
+      lcBox.textContent = `LibreCAL detected on USB ${lc.location || ""} (${lc.tty || lc.devnode || ""}) — no r/w access.\nRun: sudo librevnactl permissions install`;
+    } else {
+      lcBox.textContent = "No LibreCAL detected on USB.\nConnect LibreCAL and click Refresh (r).";
+    }
+    const ac = cal.auto_cal;
+    const lcRunning = Boolean(app.calBusy || (ac && ac.running));
+    const progWrap = $("cm-lc-progress-wrap");
+    const progBar = $("cm-lc-progress-bar");
+    const progText = $("cm-lc-progress-text");
+    progWrap.classList.remove("hidden", "running", "done", "error");
+    if (lcRunning) {
+      const pct = Math.max(0, Math.min(100, Number(ac?.percent || 0)));
+      progWrap.classList.add("running");
+      progBar.style.width = `${pct}%`;
+      progText.textContent = `RUN  ${pct}%  ·  ${ac?.message || "Running automatic LibreCAL calibration…"}`;
+    } else if (app.lcLastError) {
+      progWrap.classList.add("error");
+      progBar.style.width = "100%";
+      progText.textContent = `ERR  ·  ${app.lcLastError}`;
+    } else if (app.lcLastState) {
+      progWrap.classList.add("done");
+      progBar.style.width = "100%";
+      progText.textContent = `DONE 100%  ·  ${app.lcLastState}`;
+    } else {
+      progBar.style.width = "0%";
+      progText.textContent = "IDLE  0%  ·  Press g or click Run Auto-Cal to calibrate";
+    }
+    const lcPane = document.querySelector('#cal-modal .tab-pane[data-pane="librecal"]');
+    $("cm-lc-form")?.classList.toggle("locked", lcRunning);
+    lcPane?.querySelectorAll("input, select, button").forEach((elItem) => {
+      elItem.disabled = lcRunning;
+    });
+    document.querySelectorAll("#cal-modal .tab-btn, #cm-toggle, #cm-clear").forEach((b) => {
+      b.disabled = lcRunning;
+    });
+    updateLibreCalPreview();
+
+    // Tab 3: Manual steps
+    const s = app.state?.settings || {};
+    $("cm-manual-grid").textContent =
+      `New manual cal grid (from main UI): ${fmtFreq(s.start_hz || 0, 2)}–${fmtFreq(s.stop_hz || 0, 2)} · ${s.points || 501} pt · IFBW ${fmtFreq(s.ifbw_hz || 5000, 2)} · ${s.power_dbm ?? -10} dBm`;
     const stepsList = $("cm-steps-list");
     app.calStepIdx = Math.max(0, Math.min(CAL_STEPS.length - 1, app.calStepIdx));
     stepsList.replaceChildren(...CAL_STEPS.map(([label, mtype, extra], idx) => {
@@ -1438,17 +1726,27 @@
     stepsList.children[app.calStepIdx]?.scrollIntoView({ block: "nearest" });
     $("cm-demo-row").classList.toggle("hidden", app.state?.identity?.location !== "demo");
 
+    // Tab 4: Save & Kit
+    const cparams = cal.params || {};
+    const pBits = [];
+    if (cparams.source) pBits.push(`src=${cparams.source}`);
+    if (cparams.ifbw_hz) pBits.push(`IFBW=${fmtFreq(cparams.ifbw_hz, 2)}`);
+    if (cparams.power_dbm != null) pBits.push(`Pwr=${Number(cparams.power_dbm).toFixed(1)}dBm`);
+    if (cparams.sweeps_per_standard) pBits.push(`${cparams.sweeps_per_standard}×/std`);
+    if (cparams.librecal) {
+      const pm = Object.entries(cparams.librecal.port_map || {}).map(([k, v]) => `${k.toUpperCase()}→${v}`).join(",");
+      pBits.push(`LibreCAL(${cparams.librecal.coeff_set || "FACTORY"} ${pm} ${cparams.librecal.temperature_c ?? "?"}°C)`);
+    }
     $("cm-details").textContent =
-      `Active file: ${activeSrc || "(unsaved / none)"}\n` +
-      `Active kit:  ${calkit.description || "Default ideal kit"}${cal.calkit_source ? ` (${cal.calkit_source})` : ""}\n` +
-      `Standards:   ${(cinfo.measurements || []).length} measured  ·  Device SN: ${cinfo.device || app.state?.device?.serial || "-"}`;
+      `Current setup: ${setupName || "(none — rename below to save in .cal metadata)"}\n` +
+      `Active file:   ${activeSrc || "(unsaved / none)"}\n` +
+      `Active kit:    ${calkit.description || "Default ideal kit"}${cal.calkit_source ? ` (${cal.calkit_source})` : ""}\n` +
+      `Standards:     ${(cinfo.measurements || []).length} measured  ·  Device SN: ${cinfo.device || app.state?.device?.serial || "-"}` +
+      (pBits.length ? `\nCal params:    ${pBits.join(" · ")}` : "");
 
-    const s = app.state?.settings || {};
+    syncInput($("cm-setup-name"), setupName);
     if (!$("cm-save-name").value && s.start_hz !== undefined) {
-      const ports = (cal.ports?.length ? cal.ports : [1, 2]).join("");
-      const f0 = fmtFreq(s.start_hz, 2).replace(/\s+/g, "").replace(".", "_");
-      const f1 = fmtFreq(s.stop_hz, 2).replace(/\s+/g, "").replace(".", "_");
-      $("cm-save-name").placeholder = `${cal.type || "SOLT"}_${ports}_${f0}-${f1}_${s.points || 501}pt.cal`;
+      $("cm-save-name").placeholder = defaultCalFileName(cal, s);
     }
 
     const kitList = $("cm-kit-list");
@@ -1470,10 +1768,11 @@
       }));
     }
 
-    const keys = [["1/2/3/Tab", "tabs"], ["↑↓/jk", "select"]];
+    const keys = [["1-4/Tab", "tabs"], ["↑↓/jk", "select"]];
     if (app.calTab === "load") keys.push(["Enter/l", "load"], ["a", "adopt"], ["u", "upload"], ["d", "delete"], ["r", "refresh"]);
+    else if (app.calTab === "librecal") keys.push(["g", "auto-cal"], ["D", "detect"], ["e", "new setup"], ["u", "UI grid"], ["r", "refresh"]);
     else if (app.calTab === "calibrate") keys.push(["Enter/m", "measure"], ["s", "SOLT"], ["o/O", "OSL1/2"], ["n", "Thru"], ["T", "TRL"]);
-    else keys.push(["w", "save .cal"], ["Enter", "load kit"]);
+    else keys.push(["e", "rename setup"], ["w", "save .cal"], ["Enter", "load kit"]);
     keys.push(["t", "on/off"], ["x", "clear"], ["Esc", "close"]);
     $("cm-keybar").replaceChildren(...keys.map(([k, desc]) => {
       const sp = el("span");
@@ -1607,8 +1906,8 @@
 
     const cinfo = cal.info || {};
     $("cal-info").textContent = cal.active
-      ? `${cal.enabled ? "ON" : "OFF"} · ${cal.type}[${(cal.ports || []).join(",")}] · ${fmtFreq(cinfo.start_hz || 0, 2)}–${fmtFreq(cinfo.stop_hz || 0, 2)} (${cinfo.points || 0}pt)${cal.source ? " · " + cal.source.split("/").pop() : ""}`
-      : "No active calibration. Press K or Manage to load or calibrate.";
+      ? `${cal.enabled ? "ON" : "OFF"} · ${cal.type}[${(cal.ports || []).join(",")}] · ${fmtFreq(cinfo.start_hz || 0, 2)}–${fmtFreq(cinfo.stop_hz || 0, 2)} (${cinfo.points || 0}pt)${cal.setup ? " · " + cal.setup : ""}${cal.source ? " · " + cal.source.split("/").pop() : ""}`
+      : `${cal.setup ? `Setup: ${cal.setup} · ` : ""}No active calibration. Press K or Manage to load or calibrate.`;
 
     const de = state.deembedding || {};
     syncInput($("de-p1-delay"), `${((de.port1?.delay_s || 0) * 1e12).toFixed(2)}ps`);
@@ -1779,15 +2078,22 @@
       if (e.key === "Escape") { e.preventDefault(); closeCalModal(); return; }
       if (isEditing(e.target)) {
         if (e.key === "Enter" && e.target.id === "cm-save-name") { e.preventDefault(); saveCalFromModal(); }
+        else if (e.key === "Enter" && e.target.id === "cm-setup-name") {
+          e.preventDefault(); commitCalSetup(e.target.value); e.target.blur();
+        } else if (e.key === "Enter" && e.target.id.startsWith("cm-lc-")) {
+          e.preventDefault(); updateLibreCalPreview(); e.target.blur();
+        }
         return;
       }
       if (e.key === "q") { e.preventDefault(); closeCalModal(); return; }
+      if (app.calBusy || app.state?.calibration?.auto_cal?.running) { e.preventDefault(); return; }
       if (e.key === "1") { e.preventDefault(); switchCalTab("load"); return; }
-      if (e.key === "2") { e.preventDefault(); switchCalTab("calibrate"); return; }
-      if (e.key === "3") { e.preventDefault(); switchCalTab("save"); return; }
+      if (e.key === "2") { e.preventDefault(); switchCalTab("librecal"); return; }
+      if (e.key === "3") { e.preventDefault(); switchCalTab("calibrate"); return; }
+      if (e.key === "4") { e.preventDefault(); switchCalTab("save"); return; }
       if (e.key === "Tab" || e.key === "[" || e.key === "]") {
         e.preventDefault();
-        const tabs = ["load", "calibrate", "save"];
+        const tabs = ["load", "librecal", "calibrate", "save"];
         const dir = (e.shiftKey || e.key === "[") ? -1 : 1;
         switchCalTab(tabs[(tabs.indexOf(app.calTab) + dir + tabs.length) % tabs.length]);
         return;
@@ -1813,6 +2119,12 @@
         runCalOp("cal_enable", { enabled: !app.state?.calibration?.enabled }, `Calibration ${!app.state?.calibration?.enabled ? "ON" : "OFF"}.`);
         return;
       }
+      if (e.key === "e") {
+        e.preventDefault();
+        if (app.calTab === "librecal") $("cm-lc-setup").focus();
+        else { switchCalTab("save"); $("cm-setup-name").focus(); }
+        return;
+      }
       if (e.key === "x") { e.preventDefault(); runCalOp("cal_clear", {}, "Cleared calibration."); return; }
       if (e.key === "w") { e.preventDefault(); switchCalTab("save"); $("cm-save-name").focus(); return; }
       if (e.key === "r") { e.preventDefault(); refreshCalLists(false); return; }
@@ -1822,6 +2134,10 @@
         else if (e.key === "a") { e.preventDefault(); $("cm-adopt").checked = !$("cm-adopt").checked; calMsg(`Adopt sweep grid: ${$("cm-adopt").checked ? "ON" : "OFF"}.`); }
         else if (e.key === "u") { e.preventDefault(); $("cm-upload").click(); }
         else if (e.key === "d" || e.key === "Delete") { e.preventDefault(); deleteSelectedCal(); }
+      } else if (app.calTab === "librecal") {
+        if (e.key === "g" || e.key === "G") { e.preventDefault(); runLibreCalAuto(); }
+        else if (e.key === "D") { e.preventDefault(); detectLibreCalPorts(); }
+        else if (e.key === "u") { e.preventDefault(); syncLibreCalGridFromState(); calMsg("Synced calibration grid from UI sweep."); }
       } else if (app.calTab === "calibrate") {
         if (e.key === "Enter" || e.key === "m") { e.preventDefault(); measureSelectedStep(); }
         else if (e.key === "s") { e.preventDefault(); runCalOp("cal_compute", { type: "SOLT", ports: [1, 2] }, "Computed SOLT 1+2."); }
@@ -2013,6 +2329,19 @@
     const btn = e.target.closest("button[data-demo]");
     if (btn) runCalOp("demo_fixture", { fixture: btn.dataset.demo }, `Demo fixture → ${btn.dataset.demo.toUpperCase()}.`);
   };
+  $("cm-lc-run").onclick = runLibreCalAuto;
+  $("cm-lc-detect").onclick = detectLibreCalPorts;
+  $("cm-lc-grid").onclick = () => { syncLibreCalGridFromState(); calMsg("Synced calibration grid from UI sweep."); };
+  $("cm-lc-refresh").onclick = () => refreshLibreCalStatus(false);
+  for (const id of ["cm-lc-setup", "cm-lc-start", "cm-lc-stop", "cm-lc-points", "cm-lc-ifbw", "cm-lc-p1", "cm-lc-p2"]) {
+    $(id).addEventListener("input", updateLibreCalPreview);
+    $(id).addEventListener("change", updateLibreCalPreview);
+  }
+  for (const btn of document.querySelectorAll("button[data-lc-std]")) {
+    btn.onclick = () => switchLibreCalVerify(btn.dataset.lcStd);
+  }
+  $("cm-setup-btn").onclick = () => commitCalSetup($("cm-setup-name").value);
+  $("cm-setup-name").onchange = () => commitCalSetup($("cm-setup-name").value);
   $("cm-save-btn").onclick = saveCalFromModal;
   $("cm-load-kit-btn").onclick = loadSelectedKit;
 

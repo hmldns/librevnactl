@@ -27,6 +27,7 @@ from textual.worker import get_current_worker
 from . import mathlib, render, touchstone
 from .config import AppConfig
 from .errors import control_error
+from .library import default_cal_filename
 from .session import SessionStore
 from .protocol import (
     DEFAULT_MAX_IFBW,
@@ -63,6 +64,20 @@ NUMBER_RE = re.compile(r"[+-]?(?:\d+(?:\.\d*)?|\.\d+)")
 FREQ_UNITS = (("kHz", "k"), ("MHz", "M"), ("GHz", "G"))
 IFBW_UNITS = (("Hz", ""), ("kHz", "k"))
 TIME_UNITS = (("ps", "ps"), ("ns", "ns"))
+
+
+def parse_points(text: str) -> int:
+    raw = text.strip().lower().replace("_", "").replace(",", "")
+    if not raw:
+        raise ValueError("enter an integer 2..50000")
+    mult = 1
+    if raw.endswith("k"):
+        mult = 1000
+        raw = raw[:-1]
+    val = int(round(float(raw) * mult))
+    if not 2 <= val <= 50_000:
+        raise ValueError("points must be 2..50000 (<=4501 single hardware sweep)")
+    return val
 
 
 class StateChanged(Message):
@@ -213,7 +228,7 @@ class ChoiceScreen(ModalScreen):
     def compose(self):
         with Vertical(id="choice"):
             yield Static(self.title_text, id="choice-title", markup=False)
-            yield OptionList(*[Option(label, id=str(i)) for i, (label, _) in enumerate(self.options)])
+            yield OptionList(*[Option(Text(label), id=str(i)) for i, (label, _) in enumerate(self.options)])
 
     def on_mount(self):
         ol = self.query_one(OptionList)
@@ -237,14 +252,22 @@ class ChoiceScreen(ModalScreen):
 class CalibrationScreen(ModalScreen):
     """Keyboard-first tabbed LibreVNA format-3 Calibration Manager (default tab: Load)."""
 
-    TABS = (("load", "1 Load"), ("calibrate", "2 Calibrate"), ("save", "3 Save & Kit"))
+    TABS = (
+        ("load", "1 Load"),
+        ("librecal", "2 LibreCAL"),
+        ("calibrate", "3 Manual"),
+        ("save", "4 Save & Kit"),
+    )
+    LC_PORT_CHOICES = (1, 2, 3, 4, "auto", "unused")
+    LC_SWEEP_CHOICES = (1, 3, 5, 10)
 
     BINDINGS = [
         Binding("escape", "close", "Close", priority=True),
         Binding("q", "close", "Close", priority=True),
         Binding("1", "switch_tab('load')", "Load", priority=True),
-        Binding("2", "switch_tab('calibrate')", "Calibrate", priority=True),
-        Binding("3", "switch_tab('save')", "Save/Kit", priority=True),
+        Binding("2", "switch_tab('librecal')", "LibreCAL", priority=True),
+        Binding("3", "switch_tab('calibrate')", "Manual", priority=True),
+        Binding("4", "switch_tab('save')", "Save/Kit", priority=True),
         Binding("tab", "next_tab(1)", "Next Tab", priority=True),
         Binding("shift+tab", "next_tab(-1)", "Prev Tab", priority=True),
         Binding("right_square_bracket", "next_tab(1)", show=False, priority=True),
@@ -252,6 +275,7 @@ class CalibrationScreen(ModalScreen):
         Binding("j", "move_cursor(1)", show=False, priority=True),
         Binding("k", "move_cursor(-1)", show=False, priority=True),
         Binding("t", "toggle_cal", "On/Off", priority=True),
+        Binding("e", "edit_setup", "Setup", priority=True),
         Binding("w", "save_cal", "Save", priority=True),
         Binding("x", "clear_cal", "Clear", priority=True),
         Binding("a", "toggle_adopt", show=False, priority=True),
@@ -259,6 +283,9 @@ class CalibrationScreen(ModalScreen):
         Binding("p", "custom_path", show=False, priority=True),
         Binding("r", "refresh_lists", show=False, priority=True),
         Binding("d,delete", "delete_selected", show=False, priority=True),
+        Binding("g,G", "run_librecal", show=False, priority=True),
+        Binding("D", "detect_librecal_ports", show=False, priority=True),
+        Binding("u", "sync_lc_grid", show=False, priority=True),
         Binding("m", "measure_selected", show=False, priority=True),
         Binding("s", "compute('SOLT')", show=False, priority=True),
         Binding("o", "compute('OSL1')", show=False, priority=True),
@@ -268,21 +295,27 @@ class CalibrationScreen(ModalScreen):
     ]
     CSS = """
     CalibrationScreen { align: center middle; background: transparent; }
-    #cal-box { width: 92; max-width: 96%; height: auto; max-height: 92%; padding: 1 2; border: round $primary; background: ansi_default; }
+    #cal-box { width: 90; max-width: 96%; height: 24; max-height: 94%; padding: 0 2; border: round $primary; background: ansi_default; }
     #cal-title { text-style: bold; color: $primary; width: auto; }
-    #cal-tabs { height: 3; margin-top: 1; }
-    #cal-tabs Button { margin-right: 1; min-width: 0; padding: 0 2; }
-    #cal-tabs Button.active-tab { border: heavy $primary; color: $primary; text-style: bold; }
-    #cal-status { margin: 1 0; height: auto; }
-    .cal-pane { height: auto; }
-    .cal-list { height: 11; border: solid $panel; background: ansi_default; }
-    #cal-details { height: auto; margin-bottom: 1; color: $text-muted; }
-    .btn-row { height: 3; margin-top: 1; }
-    .btn-row Button { margin-right: 1; min-width: 0; padding: 0 1; }
-    #cal-global-row { height: 3; margin-top: 1; }
-    #cal-global-row Button { margin-right: 1; min-width: 0; padding: 0 2; }
-    #cal-keys { margin-top: 1; height: auto; }
-    #cal-msg { margin-top: 1; color: $primary; height: auto; }
+    #cal-tabs { height: 1; margin-top: 0; }
+    #cal-tabs Button { margin-right: 1; min-width: 0; padding: 0; }
+    #cal-tabs Button.active-tab { background: $primary; color: $background; text-style: bold; }
+    #cal-status { margin: 0; height: auto; }
+    .cal-pane { height: 1fr; }
+    .cal-list { height: 1fr; min-height: 4; border: solid $panel; background: ansi_default; }
+    #cal-lc-opts { height: 1fr; min-height: 4; border: solid $panel; background: ansi_default; }
+    #cal-lc-opts:disabled { opacity: 0.55; }
+    #cal-lc-status { height: auto; margin-bottom: 0; }
+    #cal-lc-progress { height: 1; margin-bottom: 0; }
+    #cal-manual-grid { height: auto; margin-bottom: 0; color: $text-muted; }
+    #cal-details { height: auto; margin-bottom: 0; color: $text-muted; }
+    .btn-row { height: 1; margin-top: 0; }
+    .btn-row Static { width: auto; padding-top: 0; }
+    .btn-row Button { margin-right: 1; min-width: 0; padding: 0; }
+    #cal-global-row { height: 1; margin-top: 1; }
+    #cal-global-row Button { margin-right: 1; min-width: 0; padding: 0; }
+    #cal-keys { margin-top: 0; height: auto; }
+    #cal-msg { margin-top: 0; color: $primary; height: auto; }
     #cal-msg.err { color: $error; }
     """
 
@@ -310,55 +343,99 @@ class CalibrationScreen(ModalScreen):
         self.adopt_sweep = True
         self.cal_files: list[dict] = []
         self.calkit_files: list[dict] = []
+        self.lc_status: dict = {}
+        self.lc_setup: str = ""
+        self.lc_start_hz: int | None = None
+        self.lc_stop_hz: int | None = None
+        self.lc_points: int | None = None
+        self.lc_ifbw_hz: int | None = None
+        self.lc_power_dbm: float | None = None
+        self.lc_port1: int | str = 1
+        self.lc_port2: int | str = 2
+        self.lc_coeff_set: str = "FACTORY"
+        self.lc_sweeps: int = 3
+        self.lc_isolation: bool = False
+        self.lc_auto_save: bool = True
+        self.lc_allow_unstable: bool = False
+        self.lc_last_state: str = ""
+        self.lc_last_error: str = ""
+        self._init_lc_grid_from_report()
+
+    def _init_lc_grid_from_report(self) -> None:
+        s = (self.report or {}).get("settings") or {}
+        if s.get("start_hz") is not None:
+            self.lc_start_hz = int(s["start_hz"])
+        if s.get("stop_hz") is not None:
+            self.lc_stop_hz = int(s["stop_hz"])
+        if s.get("points") is not None:
+            self.lc_points = int(s["points"])
+        if s.get("ifbw_hz") is not None:
+            self.lc_ifbw_hz = int(s["ifbw_hz"])
+        if s.get("power_dbm") is not None:
+            self.lc_power_dbm = float(s["power_dbm"])
 
     def compose(self):
         with Vertical(id="cal-box"):
-            yield Static("Calibration Manager (LibreVNA format-3 .cal)", id="cal-title", markup=False)
+            yield Static("Calibration Manager (LibreVNA format-3 .cal · LibreCAL)", id="cal-title", markup=False)
             with Horizontal(id="cal-tabs"):
                 for tid, label in self.TABS:
-                    yield Button(label, id=f"tab-{tid}", classes="active-tab" if tid == self.active_tab else "")
+                    yield Button(Text(label), id=f"tab-{tid}", compact=True, classes="active-tab" if tid == self.active_tab else "")
             yield Static("", id="cal-status", markup=False)
 
             # Tab 1: Load (default)
             with Vertical(id="pane-load", classes="cal-pane"):
                 yield OptionList(id="cal-load-list", classes="cal-list")
                 with Horizontal(classes="btn-row"):
-                    yield Button("[Enter] Load", id="btn-load-sel", variant="primary")
-                    yield Button("[a] Adopt: ON", id="btn-adopt")
-                    yield Button("[p] Path", id="btn-load-path")
-                    yield Button("[r] Refresh", id="btn-refresh")
-                    yield Button("[d] Delete", id="btn-delete-cal", variant="error")
+                    yield Button(Text("[Enter] Load"), id="btn-load-sel", variant="primary", compact=True)
+                    yield Button(Text("[a] Adopt: ON"), id="btn-adopt", compact=True)
+                    yield Button(Text("[p] Path"), id="btn-load-path", compact=True)
+                    yield Button(Text("[r] Refresh"), id="btn-refresh", compact=True)
+                    yield Button(Text("[d] Delete"), id="btn-delete-cal", variant="error", compact=True)
 
-            # Tab 2: Calibrate (Measure & Compute)
+            # Tab 2: LibreCAL Automatic Calibration (New Calibration)
+            with Vertical(id="pane-librecal", classes="cal-pane"):
+                yield Static("Checking LibreCAL status…", id="cal-lc-status", markup=False)
+                yield Static("", id="cal-lc-progress", markup=False)
+                yield OptionList(id="cal-lc-opts")
+                with Horizontal(classes="btn-row"):
+                    yield Button(Text("[g] Auto-Cal"), id="btn-lc-run", variant="primary", compact=True)
+                    yield Button(Text("[D] Detect"), id="btn-lc-detect", compact=True)
+                    yield Button(Text("[e] New Setup"), id="btn-lc-setup", compact=True)
+                    yield Button(Text("[u] UI Grid"), id="btn-lc-grid", compact=True)
+                    yield Button(Text("[r] Refresh"), id="btn-lc-refresh", compact=True)
+
+            # Tab 3: Manual Calibrate (Measure & Compute)
             with Vertical(id="pane-calibrate", classes="cal-pane"):
+                yield Static("", id="cal-manual-grid", markup=False)
                 yield OptionList(id="cal-steps", classes="cal-list")
                 with Horizontal(classes="btn-row"):
-                    yield Button("[m] Measure", id="btn-measure", variant="warning")
-                    yield Button("[s] SOLT 1+2", id="btn-solt12", variant="primary")
-                    yield Button("[o] OSL P1", id="btn-osl1")
-                    yield Button("[O] OSL P2", id="btn-osl2")
-                    yield Button("[n] Thru", id="btn-thru")
-                    yield Button("[T] TRL", id="btn-trl")
+                    yield Button(Text("[m] Measure"), id="btn-measure", variant="warning", compact=True)
+                    yield Button(Text("[s] SOLT 1+2"), id="btn-solt12", variant="primary", compact=True)
+                    yield Button(Text("[o] OSL P1"), id="btn-osl1", compact=True)
+                    yield Button(Text("[O] OSL P2"), id="btn-osl2", compact=True)
+                    yield Button(Text("[n] Thru"), id="btn-thru", compact=True)
+                    yield Button(Text("[T] TRL"), id="btn-trl", compact=True)
                 if self.demo:
                     with Horizontal(classes="btn-row"):
                         yield Static("Demo: ", markup=False)
                         for name in ("dut", "open", "short", "load", "thru", "isolation"):
-                            yield Button(name.upper(), id=f"demo-{name}")
+                            yield Button(Text(name.upper()), id=f"demo-{name}", compact=True)
 
-            # Tab 3: Save & Calkit
+            # Tab 4: Save & Calkit (Current Loaded Calibration)
             with Vertical(id="pane-save", classes="cal-pane"):
                 yield Static("", id="cal-details", markup=False)
                 yield OptionList(id="cal-kit-list", classes="cal-list")
                 with Horizontal(classes="btn-row"):
-                    yield Button("[w] Save .cal", id="btn-save", variant="success")
-                    yield Button("[Enter] Load Kit", id="btn-load-kit", variant="primary")
-                    yield Button("[p] Kit Path", id="btn-kit-path")
-                    yield Button("[r] Refresh", id="btn-refresh-kit")
+                    yield Button(Text("[e] Rename Setup"), id="btn-setup", compact=True)
+                    yield Button(Text("[w] Save .cal"), id="btn-save", variant="success", compact=True)
+                    yield Button(Text("[Enter] Load Kit"), id="btn-load-kit", variant="primary", compact=True)
+                    yield Button(Text("[p] Kit Path"), id="btn-kit-path", compact=True)
+                    yield Button(Text("[r] Refresh"), id="btn-refresh-kit", compact=True)
 
             with Horizontal(id="cal-global-row"):
-                yield Button("[t] On/Off", id="btn-toggle")
-                yield Button("[x] Clear", id="btn-clear", variant="error")
-                yield Button("[q] Close", id="btn-close")
+                yield Button(Text("[t] On/Off"), id="btn-toggle", compact=True)
+                yield Button(Text("[x] Clear"), id="btn-clear", variant="error", compact=True)
+                yield Button(Text("[q] Close"), id="btn-close", compact=True)
 
             yield Static("", id="cal-keys", markup=False)
             yield Static("Loading calibration library…", id="cal-msg", markup=False)
@@ -373,7 +450,12 @@ class CalibrationScreen(ModalScreen):
         return (self.report or {}).get("calibration") or {}
 
     def _active_list(self) -> OptionList:
-        lid = {"load": "#cal-load-list", "calibrate": "#cal-steps", "save": "#cal-kit-list"}[self.active_tab]
+        lid = {
+            "load": "#cal-load-list",
+            "librecal": "#cal-lc-opts",
+            "calibrate": "#cal-steps",
+            "save": "#cal-kit-list",
+        }[self.active_tab]
         return self.query_one(lid, OptionList)
 
     def _focus_active_list(self) -> None:
@@ -386,6 +468,16 @@ class CalibrationScreen(ModalScreen):
             btn = self.query_one(f"#tab-{tid}", Button)
             btn.set_class(active, "active-tab")
         self._refresh_keybar()
+        self._sync_busy_ui()
+
+    def _sync_busy_ui(self) -> None:
+        ac = self._cal_data().get("auto_cal")
+        locked = bool(self.busy or (isinstance(ac, dict) and ac.get("running")))
+        self.query_one("#cal-lc-opts", OptionList).disabled = locked
+        for bid in ("#btn-lc-run", "#btn-lc-detect", "#btn-lc-setup", "#btn-lc-grid", "#btn-lc-refresh", "#btn-toggle", "#btn-clear"):
+            self.query_one(bid, Button).disabled = locked
+        for tid, _ in self.TABS:
+            self.query_one(f"#tab-{tid}", Button).disabled = locked
 
     def _refresh_keybar(self) -> None:
         bar = Text()
@@ -394,13 +486,20 @@ class CalibrationScreen(ModalScreen):
             bar.append(k, style=f"bold {AMBER}")
             bar.append(f" {desc}  ", style="dim")
 
-        kv("1/2/3/Tab", "tabs")
+        kv("1-4/Tab", "tabs")
         kv("↑↓/jk", "select")
         if self.active_tab == "load":
             kv("Enter/l", "load")
             kv("a", f"adopt={'ON' if self.adopt_sweep else 'OFF'}")
             kv("p", "path")
             kv("d", "delete")
+            kv("r", "refresh")
+        elif self.active_tab == "librecal":
+            kv("Enter", "edit/cycle")
+            kv("g", "auto-cal")
+            kv("D", "detect")
+            kv("e", "new setup")
+            kv("u", "UI grid")
             kv("r", "refresh")
         elif self.active_tab == "calibrate":
             kv("Enter/m", "measure")
@@ -409,11 +508,11 @@ class CalibrationScreen(ModalScreen):
             kv("n", "Thru")
             kv("T", "TRL")
         else:
+            kv("e", "rename setup")
             kv("w", "save .cal")
             kv("Enter", "load kit")
             kv("p", "kit path")
         kv("t", "on/off")
-        kv("w", "save")
         kv("x", "clear")
         kv("Esc", "close")
         self.query_one("#cal-keys", Static).update(bar)
@@ -433,13 +532,24 @@ class CalibrationScreen(ModalScreen):
             return m
         return None
 
+    @staticmethod
+    def _fmt_lc_port(val: int | str) -> str:
+        if val == "auto":
+            return "Auto-detect"
+        if val == "unused":
+            return "Unused (1-port)"
+        return f"LibreCAL Port {val}"
+
     def _refresh_view(self) -> None:
         cal = self._cal_data()
         info = cal.get("info") or {}
         calkit = info.get("calkit") or {}
+        s = (self.report or {}).get("settings") or {}
+        setup_name = str(cal.get("setup") or "")
         status = Text()
         state = "ON" if cal.get("enabled") else "OFF"
-        status.append(f"CAL {state}  ", style=f"bold {TEAL if cal.get('enabled') else ROSE}")
+        status.append("Active cal: ", style="dim")
+        status.append(f"{state}  ", style=f"bold {TEAL if cal.get('enabled') else ROSE}")
         status.append(f"{cal.get('type', 'None')} {cal.get('ports') or []}  ", style="bold")
         status.append(f"{(cal.get('interpolation') or 'none').upper()}  ", style=AMBER)
         if info.get("start_hz") is not None:
@@ -448,11 +558,13 @@ class CalibrationScreen(ModalScreen):
                 f"({info.get('points', 0)} pts)  ",
                 style="dim",
             )
+        if setup_name:
+            status.append(f"Setup: {setup_name}  ", style=TEAL)
         if cal.get("source"):
             status.append(f"File: {Path(cal['source']).name}", style="dim")
         self.query_one("#cal-status", Static).update(status)
 
-        self.query_one("#btn-adopt", Button).label = f"[a] Adopt: {'ON' if self.adopt_sweep else 'OFF'}"
+        self.query_one("#btn-adopt", Button).label = Text(f"[a] Adopt: {'ON' if self.adopt_sweep else 'OFF'}")
 
         # Tab 1: Load list
         ol_load = self.query_one("#cal-load-list", OptionList)
@@ -461,7 +573,7 @@ class CalibrationScreen(ModalScreen):
         ol_load.clear_options()
         active_idx = None
         if not self.cal_files:
-            ol_load.add_option(Option("  (No .cal files found in library or ./calibrations — press [p] for custom path or [2] to calibrate)", disabled=True))
+            ol_load.add_option(Option(Text("  (No .cal files found in library or ./calibrations — press [2] LibreCAL, [3] Manual, or [p] path)"), disabled=True))
         else:
             for idx, c in enumerate(self.cal_files):
                 cpath = str(Path(c["path"]).resolve()) if Path(c["path"]).exists() else c["path"]
@@ -475,13 +587,103 @@ class CalibrationScreen(ModalScreen):
                     else "?"
                 )
                 ports_s = ",".join(str(p) for p in (c.get("ports") or []))
-                loc = "lib" if c.get("in_library") else "dir"
-                line = f"{star} {c['name'][:34]:34s} {str(c.get('type') or '?'):6s}[{ports_s:3s}] {rng:17s} {c.get('points', 0):4d}pt [{loc}]"
-                ol_load.add_option(Option(line, id=str(idx)))
+                is_ecal = str(c.get("calkit_manufacturer") or "").startswith("LibreCAL")
+                tag = "eCal" if is_ecal else ("lib" if c.get("in_library") else "dir")
+                setup_tag = f" ({c['setup']})" if c.get("setup") else ""
+                label_str = f"{c['name']}{setup_tag}"
+                line = f"{star} {label_str[:34]:34s} {str(c.get('type') or '?'):5s}[{ports_s:3s}] {rng:17s} {c.get('points', 0):4d}pt [{tag}]"
+                ol_load.add_option(Option(Text(line), id=str(idx)))
             target_hl = active_idx if prev_load is None and active_idx is not None else (prev_load or 0)
             ol_load.highlighted = max(0, min(len(self.cal_files) - 1, target_hl))
 
-        # Tab 2: Measure steps
+        # Tab 2: LibreCAL status + live progress bar + NEW calibration options
+        lc = self.lc_status or {}
+        lc_txt = Text()
+        auto_cal = cal.get("auto_cal")
+        ac_running = bool(self.busy or (isinstance(auto_cal, dict) and auto_cal.get("running")))
+        if lc.get("connected"):
+            stable = bool(lc.get("stabilized"))
+            lc_txt.append("LibreCAL READY  " if stable else "LibreCAL HEATING  ", style=f"bold {TEAL if stable else AMBER}")
+            lc_txt.append(f"SN {lc.get('serial', '?')} · FW {lc.get('firmware', '?')} · ", style="bold")
+            lc_txt.append(f"{lc.get('temperature_c', 0.0):.1f}°C ({lc.get('heater_power_w', 0.0):.2f}W) · ", style=TEAL if stable else AMBER)
+            lc_txt.append(f"via {lc.get('transport', '?')}", style="dim")
+            if lc.get("factory_delay_warning"):
+                lc_txt.append("  [THRU erratum SN]", style=f"bold {ROSE}")
+        elif lc.get("detected"):
+            err = lc.get("error") or {}
+            lc_txt.append("LibreCAL DETECTED (NO ACCESS)  ", style=f"bold {ROSE}")
+            lc_txt.append(err.get("message") or "Run: sudo ~/.local/bin/librevnactl permissions install", style="dim")
+        else:
+            lc_txt.append("LibreCAL NOT DETECTED  ", style=f"bold {AMBER}")
+            lc_txt.append("Connect LibreCAL via USB and press [r] to refresh.", style="dim")
+        self.query_one("#cal-lc-status", Static).update(lc_txt)
+
+        prog = Text()
+        bar_w = 22
+        if ac_running:
+            pct = int((auto_cal or {}).get("percent") or 0)
+            pct = max(0, min(100, pct))
+            filled = int(round(bar_w * pct / 100.0))
+            step_msg = str((auto_cal or {}).get("message") or self.lc_last_state or "Running automatic calibration…")
+            prog.append("RUN  ", style=f"bold {AMBER}")
+            prog.append("█" * filled, style=TEAL)
+            prog.append("░" * (bar_w - filled), style="dim")
+            prog.append(f" {pct:3d}%  ", style="bold")
+            prog.append(step_msg[:48], style="")
+        elif self.lc_last_error:
+            prog.append("ERR  ", style=f"bold {ROSE}")
+            prog.append(self.lc_last_error[:78], style=ROSE)
+        elif self.lc_last_state:
+            prog.append("DONE ", style=f"bold {TEAL}")
+            prog.append("█" * bar_w, style=TEAL)
+            prog.append(" 100%  ", style="bold")
+            prog.append(self.lc_last_state[:48], style=TEAL)
+        else:
+            prog.append("IDLE ", style="dim")
+            prog.append("░" * bar_w, style="dim")
+            prog.append("   0%  ", style="dim")
+            prog.append("Press [g] to run Auto-Cal · [Enter] to edit row", style="dim")
+        self.query_one("#cal-lc-progress", Static).update(prog)
+
+        f0 = self.lc_start_hz if self.lc_start_hz is not None else int(s.get("start_hz", 100_000))
+        f1 = self.lc_stop_hz if self.lc_stop_hz is not None else int(s.get("stop_hz", 6_000_000_000))
+        pts = self.lc_points if self.lc_points is not None else int(s.get("points", 501))
+        ifbw = self.lc_ifbw_hz if self.lc_ifbw_hz is not None else int(s.get("ifbw_hz", 5000))
+        pwr = self.lc_power_dbm if self.lc_power_dbm is not None else float(s.get("power_dbm", -10.0))
+        used_ports = [p for p, v in ((1, self.lc_port1), (2, self.lc_port2)) if v != "unused"]
+        cal_kind = "SOLT" if len(used_ports) == 2 else "OSL"
+        save_preview = default_cal_filename(cal_kind, used_ports or [1, 2], f0, f1, pts, setup_name=self.lc_setup)
+        pts_warn = "  ⚠ segmented (>4501, slow)" if pts > 4501 else ""
+
+        ol_lc = self.query_one("#cal-lc-opts", OptionList)
+        prev_lc = ol_lc.highlighted or 0
+        ol_lc.clear_options()
+        lc_rows = [
+            f"New cal setup     : {self.lc_setup or '(none — Enter or [e] to name; spaces -> _)'}",
+            f"Start frequency   : {format_frequency(f0, unit=True)}",
+            f"Stop frequency    : {format_frequency(f1, unit=True)}",
+            f"Sweep points      : {pts}{pts_warn}",
+            f"IFBW / Power      : {format_frequency(ifbw, unit=True)} · {pwr:g} dBm",
+            f"VNA Port 1  →     : {self._fmt_lc_port(self.lc_port1)}",
+            f"VNA Port 2  →     : {self._fmt_lc_port(self.lc_port2)}",
+            f"Coefficient set   : {self.lc_coeff_set}",
+            f"Sweeps / standard : {self.lc_sweeps}×",
+            f"2-port isolation  : {'ON (measure during LOAD)' if self.lc_isolation else 'OFF'}",
+            f"Auto-save .cal    : {'ON → ' + save_preview if self.lc_auto_save else 'OFF'}",
+            f"Allow heating temp: {'ON (override thermal lock)' if self.lc_allow_unstable else 'OFF (wait for STABLE)'}",
+        ]
+        for idx, row in enumerate(lc_rows):
+            ol_lc.add_option(Option(Text(row), id=str(idx)))
+        ol_lc.highlighted = max(0, min(len(lc_rows) - 1, prev_lc))
+
+        # Tab 3: Manual Measure steps + active sweep grid summary
+        ui_grid = (
+            f"New manual cal grid (from main UI): "
+            f"{format_frequency(s.get('start_hz', 0), unit=True)}–{format_frequency(s.get('stop_hz', 0), unit=True)} · "
+            f"{s.get('points', 501)} pt · IFBW {format_frequency(s.get('ifbw_hz', 5000), unit=True)} · "
+            f"{s.get('power_dbm', -10):g} dBm"
+        )
+        self.query_one("#cal-manual-grid", Static).update(ui_grid)
         ol_steps = self.query_one("#cal-steps", OptionList)
         prev_step = ol_steps.highlighted or 0
         ol_steps.clear_options()
@@ -491,30 +693,57 @@ class CalibrationScreen(ModalScreen):
                 mark = f"✓ {label:42s} {found.get('points', 0):4d} pts ({format_frequency(found.get('start_hz', 0))}–{format_frequency(found.get('stop_hz', 0))})"
             else:
                 mark = f"○ {label:42s} (not measured)"
-            ol_steps.add_option(Option(mark, id=str(idx)))
+            ol_steps.add_option(Option(Text(mark), id=str(idx)))
         ol_steps.highlighted = min(prev_step, len(self.STEPS) - 1)
 
-        # Tab 3: Save & Calkit
+        # Tab 4: Save & Calkit (Current Loaded Calibration)
+        cparams = cal.get("params") or {}
+        param_bits = []
+        if cparams.get("source"):
+            param_bits.append(f"src={cparams['source']}")
+        if cparams.get("ifbw_hz"):
+            param_bits.append(f"IFBW={format_frequency(cparams['ifbw_hz'], unit=True)}")
+        if cparams.get("power_dbm") is not None:
+            param_bits.append(f"Pwr={cparams['power_dbm']:.1f}dBm")
+        if cparams.get("sweeps_per_standard"):
+            param_bits.append(f"{cparams['sweeps_per_standard']}×/std")
+        lc_meta = cparams.get("librecal")
+        if isinstance(lc_meta, dict):
+            pm = lc_meta.get("port_map") or {}
+            pm_s = ",".join(f"{k.upper()}→{v}" for k, v in sorted(pm.items()))
+            param_bits.append(f"LibreCAL({lc_meta.get('coeff_set', 'FACTORY')} {pm_s} {lc_meta.get('temperature_c', '?')}°C)")
         details = (
-            f"Active file: {cal.get('source') or '(unsaved / none)'}\n"
-            f"Active kit:  {calkit.get('description') or 'Default ideal kit'}"
+            f"Current setup: {setup_name or '(none — press [e] to rename & update .cal metadata)'}\n"
+            f"Active file:   {cal.get('source') or '(unsaved / none)'}\n"
+            f"Active kit:    {calkit.get('description') or 'Default ideal kit'}"
             + (f" ({cal['calkit_source']})" if cal.get("calkit_source") else "")
-            + f"  ·  Measured standards: {len(info.get('measurements') or [])}"
+            + f"  ·  Standards: {len(info.get('measurements') or [])}"
+            + (f"\nCal params:    {' · '.join(param_bits)}" if param_bits else "")
         )
         self.query_one("#cal-details", Static).update(details)
         ol_kit = self.query_one("#cal-kit-list", OptionList)
         prev_kit = ol_kit.highlighted or 0
         ol_kit.clear_options()
         if not self.calkit_files:
-            ol_kit.add_option(Option("  (No .calkit files in ~/.local/share/librevnactl/calkits — press [p] to load from path)", disabled=True))
+            ol_kit.add_option(Option(Text("  (No .calkit files in ~/.local/share/librevnactl/calkits — press [p] to load from path)"), disabled=True))
         else:
             cur_kit = cal.get("calkit_source")
             for idx, ck in enumerate(self.calkit_files):
                 star = "★" if (cur_kit and str(Path(ck["path"]).resolve()) == str(Path(cur_kit).resolve())) else " "
                 desc = ck.get("description") or ck.get("manufacturer") or ""
-                ol_kit.add_option(Option(f"{star} {ck['name']:28s} {desc} ({ck.get('standards', 0)} stds)", id=str(idx)))
+                ol_kit.add_option(Option(Text(f"{star} {ck['name']:28s} {desc} ({ck.get('standards', 0)} stds)"), id=str(idx)))
             ol_kit.highlighted = max(0, min(len(self.calkit_files) - 1, prev_kit))
         self._refresh_keybar()
+        self._sync_busy_ui()
+
+    def _sync_busy_ui(self) -> None:
+        ac = self._cal_data().get("auto_cal")
+        locked = bool(self.busy or (isinstance(ac, dict) and ac.get("running")))
+        self.query_one("#cal-lc-opts", OptionList).disabled = locked
+        for bid in ("#btn-lc-run", "#btn-lc-detect", "#btn-lc-setup", "#btn-lc-grid", "#btn-lc-refresh", "#btn-toggle", "#btn-clear"):
+            self.query_one(bid, Button).disabled = locked
+        for tid, _ in self.TABS:
+            self.query_one(f"#tab-{tid}", Button).disabled = locked
 
     def _msg(self, text: str, *, err: bool = False) -> None:
         w = self.query_one("#cal-msg", Static)
@@ -523,20 +752,33 @@ class CalibrationScreen(ModalScreen):
 
     async def _refresh_lists(self, *, quiet: bool = False) -> None:
         try:
-            cal_res, kit_res, rep = await asyncio.gather(
+            cal_res, kit_res, rep, lc_res = await asyncio.gather(
                 asyncio.to_thread(self.client.request, "cal_list", {}),
                 asyncio.to_thread(self.client.request, "calkit_list", {}),
                 asyncio.to_thread(self.client.request, "describe", {}),
+                asyncio.to_thread(self.client.request, "librecal_status", {}),
             )
             self.cal_files = cal_res.get("calibrations") or []
             self.calkit_files = kit_res.get("calkits") or []
             self.report = rep
+            if self.lc_start_hz is None or self.lc_points is None:
+                self._init_lc_grid_from_report()
+            self.lc_status = lc_res or {}
+            sets = self.lc_status.get("coeff_sets") or []
+            if sets and self.lc_coeff_set not in sets:
+                self.lc_coeff_set = sets[0]
             self._refresh_view()
             if not quiet:
-                self._msg(f"Found {len(self.cal_files)} .cal file(s), {len(self.calkit_files)} .calkit file(s).")
+                lc_note = (
+                    f", LibreCAL {self.lc_status.get('temperature_c', 0):.1f}°C "
+                    f"({'STABLE' if self.lc_status.get('stabilized') else 'HEATING'})"
+                    if self.lc_status.get("connected")
+                    else ""
+                )
+                self._msg(f"Found {len(self.cal_files)} .cal, {len(self.calkit_files)} .calkit{lc_note}.")
             else:
                 self._msg(
-                    f"Ready — {len(self.cal_files)} .cal file(s). Press Enter/l to load, 2 to calibrate, 3 to save/kit."
+                    f"Ready — {len(self.cal_files)} .cal file(s). Enter/l load · 2 LibreCAL · 3 Manual · 4 Save/Kit."
                 )
         except Exception as exc:
             err = control_error(exc)
@@ -566,27 +808,260 @@ class CalibrationScreen(ModalScreen):
     # -- keyboard & button actions -------------------------------------------------------
 
     def action_switch_tab(self, tab: str) -> None:
-        if self.app.screen is not self or tab not in ("load", "calibrate", "save"):
+        if self.app.screen is not self or self.busy or tab not in ("load", "librecal", "calibrate", "save"):
             return
         self.active_tab = tab
         self._sync_tabs()
         self._focus_active_list()
 
     def action_next_tab(self, step: int) -> None:
-        if self.app.screen is not self:
+        if self.app.screen is not self or self.busy:
             return
         order = [tid for tid, _ in self.TABS]
         idx = (order.index(self.active_tab) + int(step)) % len(order)
         self.action_switch_tab(order[idx])
 
     def action_move_cursor(self, delta: int) -> None:
-        if self.app.screen is not self:
+        if self.app.screen is not self or self.busy:
             return
         ol = self._active_list()
         if delta > 0:
             ol.action_cursor_down()
         else:
             ol.action_cursor_up()
+
+    def action_sync_lc_grid(self) -> None:
+        if self.app.screen is not self or self.active_tab != "librecal" or self.busy:
+            return
+        self._init_lc_grid_from_report()
+        self._refresh_view()
+        self._msg("Synced LibreCAL start/stop/points/IFBW/power from current UI sweep.")
+
+    def _edit_new_lc_setup(self) -> None:
+        if self.busy:
+            return
+        def _done(val):
+            if val is not None:
+                self.lc_setup = val.strip()
+                self._refresh_view()
+                self._msg(
+                    f"New cal setup → {self.lc_setup!r} (will save with '_' for spaces when Auto-Cal runs)."
+                    if self.lc_setup
+                    else "Cleared new calibration setup name."
+                )
+
+        self.app.push_screen(
+            ValueScreen(
+                "New LibreCAL Calibration Setup Name",
+                self.lc_setup,
+                "Name for the NEW calibration (does not change currently loaded cal; spaces -> '_' in filename).",
+                lambda t: t.strip(),
+            ),
+            _done,
+        )
+
+    def action_edit_setup(self) -> None:
+        if self.app.screen is not self or self.busy:
+            return
+        if self.active_tab == "librecal":
+            self._edit_new_lc_setup()
+            return
+        current = str(self._cal_data().get("setup") or "")
+
+        async def _done(val):
+            if val is not None:
+                clean = val.strip()
+                await self._run_op(
+                    "cal_setup",
+                    {"setup": clean, "save_file": True},
+                    f"Renamed current calibration setup → {clean!r} (metadata saved)."
+                    if clean
+                    else "Cleared current calibration setup name.",
+                    refresh_files=True,
+                )
+
+        self.app.push_screen(
+            ValueScreen(
+                "Rename Current Calibration Setup",
+                current,
+                "Updates setup metadata on the CURRENT loaded calibration & saves to its .cal file at once.",
+                lambda t: t.strip(),
+            ),
+            _done,
+        )
+
+    def _activate_lc_option(self) -> None:
+        if self.busy:
+            return
+        ol = self.query_one("#cal-lc-opts", OptionList)
+        hl = ol.highlighted
+        if hl is None:
+            return
+        s = (self.report or {}).get("settings") or {}
+        if hl == 0:
+            self._edit_new_lc_setup()
+            return
+        if hl == 1:
+            cur = self.lc_start_hz if self.lc_start_hz is not None else int(s.get("start_hz", 100_000))
+
+            def _set_start(v):
+                if v is not None:
+                    self.lc_start_hz = int(v)
+                    self._refresh_view()
+
+            self.app.push_screen(
+                ValueScreen("New Cal Start Frequency", format_frequency(cur), "Type number then k / M / G.", parse_frequency, FREQ_UNITS),
+                _set_start,
+            )
+            return
+        if hl == 2:
+            cur = self.lc_stop_hz if self.lc_stop_hz is not None else int(s.get("stop_hz", 6_000_000_000))
+
+            def _set_stop(v):
+                if v is not None:
+                    self.lc_stop_hz = int(v)
+                    self._refresh_view()
+
+            self.app.push_screen(
+                ValueScreen("New Cal Stop Frequency", format_frequency(cur), "Type number then k / M / G.", parse_frequency, FREQ_UNITS),
+                _set_stop,
+            )
+            return
+        if hl == 3:
+            cur = self.lc_points if self.lc_points is not None else int(s.get("points", 501))
+
+            def _set_pts(v):
+                if v is not None:
+                    self.lc_points = int(v)
+                    self._refresh_view()
+
+            self.app.push_screen(
+                ValueScreen("New Cal Sweep Points", str(cur), "2..4501 hardware single sweep (>4501 segmented; e.g. 501 or 2k).", parse_points),
+                _set_pts,
+            )
+            return
+        if hl == 4:
+            cur_ifbw = self.lc_ifbw_hz if self.lc_ifbw_hz is not None else int(s.get("ifbw_hz", 5000))
+
+            def _set_ifbw(v):
+                if v is not None:
+                    self.lc_ifbw_hz = int(v)
+                    self._refresh_view()
+
+            self.app.push_screen(
+                ValueScreen("New Cal IF Bandwidth", format_frequency(cur_ifbw), f"{DEFAULT_MIN_IFBW} Hz – {DEFAULT_MAX_IFBW} Hz.", parse_ifbw, IFBW_UNITS),
+                _set_ifbw,
+            )
+            return
+        if hl == 5:
+            idx = (self.LC_PORT_CHOICES.index(self.lc_port1) + 1) % len(self.LC_PORT_CHOICES)
+            self.lc_port1 = self.LC_PORT_CHOICES[idx]
+        elif hl == 6:
+            idx = (self.LC_PORT_CHOICES.index(self.lc_port2) + 1) % len(self.LC_PORT_CHOICES)
+            self.lc_port2 = self.LC_PORT_CHOICES[idx]
+        elif hl == 7:
+            sets = self.lc_status.get("coeff_sets") or ["FACTORY"]
+            idx = (sets.index(self.lc_coeff_set) + 1) % len(sets) if self.lc_coeff_set in sets else 0
+            self.lc_coeff_set = sets[idx]
+        elif hl == 8:
+            idx = (self.LC_SWEEP_CHOICES.index(self.lc_sweeps) + 1) % len(self.LC_SWEEP_CHOICES)
+            self.lc_sweeps = self.LC_SWEEP_CHOICES[idx]
+        elif hl == 9:
+            self.lc_isolation = not self.lc_isolation
+        elif hl == 10:
+            self.lc_auto_save = not self.lc_auto_save
+        elif hl == 11:
+            self.lc_allow_unstable = not self.lc_allow_unstable
+        self._refresh_view()
+
+    async def action_detect_librecal_ports(self) -> None:
+        if self.app.screen is not self or self.active_tab != "librecal" or self.busy:
+            return
+        self.busy = True
+        self.lc_last_error = ""
+        self.lc_last_state = "Auto-detecting LibreCAL port connections…"
+        self._refresh_view()
+        self._msg("Auto-detecting LibreCAL port connections…")
+        try:
+            res = await asyncio.to_thread(self.client.request, "librecal_detect_ports", {})
+            self.lc_port1 = res.get("port1", "unused")
+            self.lc_port2 = res.get("port2", "unused")
+            self.lc_last_state = ""
+            self._msg(f"Detected wiring: VNA P1 → {self._fmt_lc_port(self.lc_port1)}, VNA P2 → {self._fmt_lc_port(self.lc_port2)}.")
+        except Exception as exc:
+            err = control_error(exc)
+            self.lc_last_error = f"{err.code}: {err.message}"
+            self._msg(f"{err.code}: {err.message}", err=True)
+        finally:
+            self.busy = False
+            self._refresh_view()
+
+    async def action_run_librecal(self) -> None:
+        if self.app.screen is not self or self.active_tab != "librecal" or self.busy:
+            return
+        self.busy = True
+        self.lc_last_error = ""
+        self.lc_last_state = "Starting automatic LibreCAL calibration…"
+        self._refresh_view()
+        self._msg("Starting automatic LibreCAL calibration…")
+        params: dict = {
+            "port1": self.lc_port1,
+            "port2": self.lc_port2,
+            "coeff_set": self.lc_coeff_set,
+            "sweeps": self.lc_sweeps,
+            "setup": self.lc_setup,
+            "allow_unstable_temp": self.lc_allow_unstable,
+            "include_isolation": self.lc_isolation,
+            "save": self.lc_auto_save,
+            "replace": True,
+        }
+        if self.lc_start_hz is not None:
+            params["start"] = self.lc_start_hz
+        if self.lc_stop_hz is not None:
+            params["stop"] = self.lc_stop_hz
+        if self.lc_points is not None:
+            params["points"] = self.lc_points
+        if self.lc_ifbw_hz is not None:
+            params["ifbw"] = self.lc_ifbw_hz
+        if self.lc_power_dbm is not None:
+            params["power_dbm"] = self.lc_power_dbm
+        task = asyncio.create_task(asyncio.to_thread(self.client.request, "cal_librecal", params))
+        try:
+            while not task.done():
+                await asyncio.sleep(0.25)
+                if task.done():
+                    break
+                try:
+                    rep = await asyncio.to_thread(self.client.request, "describe", {})
+                    self.report = rep
+                    if self.is_mounted:
+                        self._refresh_view()
+                        ac = (rep.get("calibration") or {}).get("auto_cal") or {}
+                        if ac.get("message"):
+                            self._msg(f"[{ac.get('percent', 0)}%] {ac['message']}")
+                except Exception:
+                    pass
+            res = await task
+            self.report = await asyncio.to_thread(self.client.request, "describe", {})
+            cal_res = await asyncio.to_thread(self.client.request, "cal_list", {})
+            self.cal_files = cal_res.get("calibrations") or []
+            self.lc_status = await asyncio.to_thread(self.client.request, "librecal_status", {})
+            saved = res.get("saved")
+            saved_note = f"Saved {Path(saved).name}" if saved else "Active in memory"
+            self.lc_last_state = saved_note
+            if self.is_mounted:
+                self._msg(f"LibreCAL auto-calibration complete & active! {saved_note}.")
+        except Exception as exc:
+            err = control_error(exc)
+            self.lc_last_state = ""
+            self.lc_last_error = f"{err.code}: {err.message}"
+            if self.is_mounted:
+                self._msg(f"{err.code}: {err.message}", err=True)
+        finally:
+            self.busy = False
+            if self.is_mounted:
+                self._refresh_view()
+                self._focus_active_list()
 
     def action_toggle_adopt(self) -> None:
         if self.app.screen is not self or self.active_tab != "load":
@@ -679,7 +1154,7 @@ class CalibrationScreen(ModalScreen):
         await self._run_op("cal_calkit_load", {"path": ck["path"]}, f"Loaded calkit {ck['name']}.")
 
     async def action_refresh_lists(self) -> None:
-        if self.app.screen is not self:
+        if self.app.screen is not self or self.busy:
             return
         await self._refresh_lists(quiet=False)
 
@@ -714,25 +1189,30 @@ class CalibrationScreen(ModalScreen):
         await self._run_op("cal_compute", {"type": cal_type, "ports": ports}, ok_msg)
 
     async def action_toggle_cal(self) -> None:
-        if self.app.screen is not self:
+        if self.app.screen is not self or self.busy:
             return
         enabled = not bool(self._cal_data().get("enabled"))
         await self._run_op("cal_enable", {"enabled": enabled}, f"Calibration {'ON' if enabled else 'OFF'}.")
 
     async def action_clear_cal(self) -> None:
-        if self.app.screen is not self:
+        if self.app.screen is not self or self.busy:
             return
         await self._run_op("cal_clear", {}, "Cleared calibration and measured standards.")
 
     def action_save_cal(self) -> None:
-        if self.app.screen is not self:
+        if self.app.screen is not self or self.busy:
             return
         s = (self.report or {}).get("settings") or {}
         cal = self._cal_data()
-        ports = "".join(str(p) for p in (cal.get("ports") or [1, 2]))
-        f0 = format_frequency(s.get("start_hz", 0), 2).replace(".", "_")
-        f1 = format_frequency(s.get("stop_hz", 0), 2).replace(".", "_")
-        default_name = f"{cal.get('type', 'SOLT')}_{ports}_{f0}-{f1}_{s.get('points', 501)}pt.cal"
+        info = cal.get("info") or {}
+        default_name = default_cal_filename(
+            cal.get("type") or "SOLT",
+            cal.get("ports") or s.get("excited_ports") or [1, 2],
+            info.get("start_hz") if info.get("start_hz") is not None else s.get("start_hz", 0),
+            info.get("stop_hz") if info.get("stop_hz") is not None else s.get("stop_hz", 0),
+            info.get("points") or s.get("points", 501),
+            setup_name=str(cal.get("setup") or ""),
+        )
 
         async def _done(name):
             if name:
@@ -747,7 +1227,7 @@ class CalibrationScreen(ModalScreen):
             ValueScreen(
                 "Save LibreVNA format-3 .cal file",
                 default_name,
-                "Name (saved in XDG data calibrations dir) or path ending in .cal",
+                "Name (saved in XDG data calibrations dir) or path ending in .cal (includes setup & params)",
                 lambda t: t if t else (_ for _ in ()).throw(ValueError("enter a file name")),
             ),
             _done,
@@ -756,6 +1236,10 @@ class CalibrationScreen(ModalScreen):
     @on(OptionList.OptionSelected, "#cal-load-list")
     async def on_load_selected(self):
         await self.action_load_selected()
+
+    @on(OptionList.OptionSelected, "#cal-lc-opts")
+    async def on_lc_opt_selected(self):
+        self._activate_lc_option()
 
     @on(OptionList.OptionSelected, "#cal-steps")
     async def on_step_selected(self):
@@ -782,10 +1266,20 @@ class CalibrationScreen(ModalScreen):
             self.action_toggle_adopt()
         elif bid == "btn-load-path":
             self.action_custom_path()
-        elif bid in ("btn-refresh", "btn-refresh-kit"):
+        elif bid in ("btn-refresh", "btn-refresh-kit", "btn-lc-refresh"):
             await self.action_refresh_lists()
         elif bid == "btn-delete-cal":
             await self.action_delete_selected()
+        elif bid == "btn-setup":
+            self.action_edit_setup()
+        elif bid == "btn-lc-setup":
+            self._edit_new_lc_setup()
+        elif bid == "btn-lc-grid":
+            self.action_sync_lc_grid()
+        elif bid == "btn-lc-run":
+            await self.action_run_librecal()
+        elif bid == "btn-lc-detect":
+            await self.action_detect_librecal_ports()
         elif bid == "btn-measure":
             await self.action_measure_selected()
         elif bid == "btn-solt12":
@@ -826,14 +1320,14 @@ class PresetScreen(ModalScreen):
     ]
     CSS = """
     PresetScreen { align: center middle; background: transparent; }
-    #preset-box { width: 88; max-width: 96%; height: auto; max-height: 90%; padding: 1 2; border: round $primary; background: ansi_default; }
+    #preset-box { width: 88; max-width: 96%; height: auto; max-height: 90%; padding: 0 2; border: round $primary; background: ansi_default; }
     #preset-title { text-style: bold; color: $primary; }
-    #preset-cur { margin: 1 0; color: $text-muted; }
-    #preset-list { height: 12; border: solid $panel; background: ansi_default; }
-    #preset-btns { height: 3; margin-top: 1; }
-    #preset-btns Button { margin-right: 1; min-width: 0; padding: 0 2; }
-    #preset-keys { margin-top: 1; height: auto; }
-    #preset-msg { margin-top: 1; color: $primary; height: auto; }
+    #preset-cur { margin: 0; color: $text-muted; }
+    #preset-list { height: 11; border: solid $panel; background: ansi_default; }
+    #preset-btns { height: 1; margin-top: 1; }
+    #preset-btns Button { margin-right: 1; min-width: 0; padding: 0; }
+    #preset-keys { margin-top: 0; height: auto; }
+    #preset-msg { margin-top: 0; color: $primary; height: auto; }
     #preset-msg.err { color: $error; }
     """
 
@@ -852,10 +1346,10 @@ class PresetScreen(ModalScreen):
             yield Static("", id="preset-cur", markup=False)
             yield OptionList(id="preset-list")
             with Horizontal(id="preset-btns"):
-                yield Button("[Enter] Apply", id="btn-pr-apply", variant="primary")
-                yield Button("[s] Save Current", id="btn-pr-save", variant="success")
-                yield Button("[d] Delete", id="btn-pr-delete", variant="error")
-                yield Button("[q] Close", id="btn-pr-close")
+                yield Button(Text("[Enter] Apply"), id="btn-pr-apply", variant="primary", compact=True)
+                yield Button(Text("[s] Save Current"), id="btn-pr-save", variant="success", compact=True)
+                yield Button(Text("[d] Delete"), id="btn-pr-delete", variant="error", compact=True)
+                yield Button(Text("[q] Close"), id="btn-pr-close", compact=True)
             yield Static("", id="preset-keys", markup=False)
             yield Static("Loading presets…", id="preset-msg", markup=False)
 
@@ -912,7 +1406,7 @@ class PresetScreen(ModalScreen):
             pts = f"{sw['points']}pt" if sw.get("points") else ""
             desc = (p.get("description") or "")[:30]
             line = f"{star} {name[:18]:18s} [{tag:3s}] {rng:15s} {pts:6s} {desc}"
-            ol.add_option(Option(line, id=str(idx)))
+            ol.add_option(Option(Text(line), id=str(idx)))
         if self.presets:
             hl = target_idx if target_idx is not None else (prev or 0)
             ol.highlighted = max(0, min(len(self.presets) - 1, hl))
@@ -1068,16 +1562,16 @@ class MarkerScreen(ModalScreen):
     ]
     CSS = """
     MarkerScreen { align: center middle; background: transparent; }
-    #mkr-box { width: 92; max-width: 96%; height: auto; max-height: 90%; padding: 1 2; border: round $primary; background: ansi_default; }
+    #mkr-box { width: 90; max-width: 96%; height: auto; max-height: 90%; padding: 0 2; border: round $primary; background: ansi_default; }
     #mkr-title { text-style: bold; color: $primary; }
-    #mkr-delta { margin: 1 0; color: $text-muted; height: auto; }
+    #mkr-delta { margin: 0; color: $text-muted; height: auto; }
     #mkr-list { height: 6; border: solid $panel; background: ansi_default; }
-    #mkr-btns { height: 3; margin-top: 1; }
-    #mkr-btns Button { margin-right: 1; min-width: 0; padding: 0 1; }
-    #mkr-global-row { height: 3; margin-top: 1; }
-    #mkr-global-row Button { margin-right: 1; min-width: 0; padding: 0 2; }
-    #mkr-keys { margin-top: 1; height: auto; }
-    #mkr-msg { margin-top: 1; color: $primary; height: auto; }
+    #mkr-btns { height: 1; margin-top: 1; }
+    #mkr-btns Button { margin-right: 1; min-width: 0; padding: 0; }
+    #mkr-global-row { height: 1; margin-top: 1; }
+    #mkr-global-row Button { margin-right: 1; min-width: 0; padding: 0; }
+    #mkr-keys { margin-top: 0; height: auto; }
+    #mkr-msg { margin-top: 0; color: $primary; height: auto; }
     #mkr-msg.err { color: $error; }
     """
 
@@ -1091,14 +1585,14 @@ class MarkerScreen(ModalScreen):
             yield Static("", id="mkr-delta", markup=False)
             yield OptionList(id="mkr-list")
             with Horizontal(id="mkr-btns"):
-                yield Button("[Enter] Freq", id="btn-mk-edit", variant="primary")
-                yield Button("[m] Best S11", id="btn-mk-best")
-                yield Button("[n] Peak S21", id="btn-mk-peak")
-                yield Button("[c] Center", id="btn-mk-center")
+                yield Button(Text("[Enter] Freq"), id="btn-mk-edit", variant="primary", compact=True)
+                yield Button(Text("[m] Best S11"), id="btn-mk-best", compact=True)
+                yield Button(Text("[n] Peak S21"), id="btn-mk-peak", compact=True)
+                yield Button(Text("[c] Center"), id="btn-mk-center", compact=True)
             with Horizontal(id="mkr-global-row"):
-                yield Button("[d] Delete", id="btn-mk-del", variant="error")
-                yield Button("[X] Clear All", id="btn-mk-clear", variant="error")
-                yield Button("[q] Close", id="btn-mk-close")
+                yield Button(Text("[d] Delete"), id="btn-mk-del", variant="error", compact=True)
+                yield Button(Text("[X] Clear All"), id="btn-mk-clear", variant="error", compact=True)
+                yield Button(Text("[q] Close"), id="btn-mk-close", compact=True)
             yield Static("", id="mkr-keys", markup=False)
             yield Static("Select M1–M4 and press Enter to type frequency (k/M/G tiles), or m/n to track extrema.", id="mkr-msg", markup=False)
 
@@ -2443,7 +2937,7 @@ class LibreVNAApp(App):
             "stop": ("Stop frequency", format_frequency(stop), "Type number then k / M / G tile.", parse_frequency, FREQ_UNITS),
             "ifbw": ("IF Bandwidth", format_frequency(s.get("ifbw_hz", 1000)), f"{DEFAULT_MIN_IFBW} Hz – {DEFAULT_MAX_IFBW} Hz (narrower = cleaner, slower).", parse_ifbw, IFBW_UNITS),
             "power_dbm": ("Excitation Power (dBm)", f"{s.get('power_dbm', -10):g}", f"{DEFAULT_MIN_POWER_DBM:g} to {DEFAULT_MAX_POWER_DBM:g} dBm.", parse_power_dbm, ()),
-            "points": ("Sweep Points", str(s.get("points", 501)), "2..4501 hardware (>4501 auto-segmented).", lambda t: int(t), ()),
+            "points": ("Sweep Points", str(s.get("points", 501)), "2..4501 hardware (>4501 segmented; accepts e.g. 501 or 2k).", parse_points, ()),
             "averaging": ("Complex Averaging", str(s.get("averaging", 1)), "1..64 sweeps averaged in complex domain.", lambda t: int(t), ()),
         }
         title, val, hint, parse_fn, units = forms[field]
