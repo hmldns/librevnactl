@@ -27,6 +27,7 @@ class Identity:
     pid: int = 0x4121
     product: str | None = "VNA"
     devnode: str | None = None
+    pin_location: bool = False
 
     @property
     def key(self) -> str:
@@ -58,7 +59,7 @@ class Identity:
         matches = devices
         if self.serial:
             matches = [d for d in matches if d.get("serial") == self.serial]
-        if self.location:
+        if self.location and (self.pin_location or not self.serial):
             matches = [d for d in matches if d.get("location") == self.location]
         if not matches:
             target = self.serial or self.location or "any"
@@ -83,7 +84,7 @@ def presence(identity: Identity, sysfs_root: Path = SYSFS_USB) -> tuple[str, tup
     for d in devices:
         if identity.serial and d.get("serial") != identity.serial:
             continue
-        if identity.location and d.get("location") != identity.location:
+        if identity.location and (identity.pin_location or not identity.serial) and d.get("location") != identity.location:
             continue
         matched = d
         break
@@ -131,14 +132,15 @@ def select_identity(
     if not filtered:
         if serial or location:
             # Explicit selection lets a daemon wait for plug-in
-            return Identity(location=location, serial=serial)
+            return Identity(location=location, serial=serial, pin_location=bool(location))
         raise ControlError(
             "not_found",
             "no LibreVNA found on USB; connect it, run `librevnactl devices`, or use --demo",
         )
     if len(filtered) > 1:
         raise ControlError("ambiguous", "multiple LibreVNA devices found; select one with --serial or --device")
-    return filtered[0]
+    chosen = filtered[0]
+    return replace(chosen, pin_location=True) if location else replace(chosen, pin_location=False)
 
 
 def runtime_dir() -> Path:

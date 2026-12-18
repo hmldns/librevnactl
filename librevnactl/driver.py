@@ -102,6 +102,7 @@ class LibreVNA:
         # Active sweep assembly state (touched under _sweep_lock)
         self._sweep_lock = threading.Lock()
         self._discard_datapoints = True
+        self._aborted_in_flight = False
         self._active_settings: SweepSettings | None = None
         self._port_stage_map: dict[int, int] = {1: 0, 2: 1}
         self._sweep_start_t = 0.0
@@ -115,6 +116,7 @@ class LibreVNA:
         self._buf_s12: np.ndarray | None = None
         self._buf_s22: np.ndarray | None = None
         self._completed: queue.Queue[RawSweep] = queue.Queue(maxsize=4)
+        self._incomplete_event = threading.Event()
 
     def open(self) -> None:
         self.cancel.clear()
@@ -149,9 +151,9 @@ class LibreVNA:
             raise
 
     def close(self) -> None:
-        if self._transport is not None and self._transport.is_open:
+        if self._transport is not None and self._transport.is_open and self._reader_error is None:
             try:
-                self.set_idle()
+                self.set_idle(timeout=0.4)
             except Exception:
                 pass
         self._stop_reader.set()
@@ -229,12 +231,14 @@ class LibreVNA:
         assert self.device_status is not None
         return self.device_status
 
-    def set_idle(self) -> None:
+    def set_idle(self, *, timeout: float | None = None) -> None:
         with self._sweep_lock:
             self._discard_datapoints = True
+            self._aborted_in_flight = False
             self._active_settings = None
+        self._incomplete_event.clear()
         self._drain_completed()
-        self._send_command(PacketType.SET_IDLE)
+        self._send_command(PacketType.SET_IDLE, timeout=timeout)
 
     def set_reference(self, ref: ReferenceSettings) -> None:
         """Apply external reference settings cleanly (LibreVNA requires Idle first)."""
@@ -269,7 +273,9 @@ class LibreVNA:
         """Upload SweepSettings to FPGA; discards any stale datapoints until Ack."""
         with self._sweep_lock:
             self._discard_datapoints = True
+            self._aborted_in_flight = False
             self._reset_sweep_buffer(settings)
+        self._incomplete_event.clear()
         self._drain_completed()
         # FPGA upload for 4501 points can take slightly longer than 500 ms
         self._send_command(PacketType.SWEEP_SETTINGS, settings.pack(), timeout=max(self.timeout, 3.0))
@@ -285,6 +291,7 @@ class LibreVNA:
                 raise ControlError("invalid_argument", "initiate_sweep requires standby=True sweep settings")
             self._reset_sweep_buffer(self._active_settings)
             self._discard_datapoints = False
+        self._incomplete_event.clear()
         self._drain_completed()
         self._send_command(PacketType.INITIATE_SWEEP)
 
@@ -301,6 +308,7 @@ class LibreVNA:
         deadline = time.monotonic() + wait_s
         last_emitted = -1
         last_emit_t = 0.0
+        incomplete_retries = 0
         with self._sweep_lock:
             start_gen = self._buf_gen
         while True:
@@ -308,8 +316,19 @@ class LibreVNA:
             if abort_check is not None and abort_check():
                 with self._sweep_lock:
                     self._discard_datapoints = True
+                    self._aborted_in_flight = True
+                self._incomplete_event.clear()
                 self._drain_completed()
                 return None
+            if self._incomplete_event.is_set():
+                self._incomplete_event.clear()
+                if self._active_settings is not None and self._active_settings.standby and incomplete_retries < 2:
+                    incomplete_retries += 1
+                    self.initiate_sweep()
+                    last_emitted = -1
+                    with self._sweep_lock:
+                        start_gen = self._buf_gen
+                    continue
             rem = deadline - time.monotonic()
             if rem <= 0:
                 raise ControlError("timeout", f"sweep timed out after {wait_s:.1f}s")
@@ -376,7 +395,7 @@ class LibreVNA:
         max_pts = self.device_info.limits_max_points if self.device_info else DEFAULT_MAX_POINTS
         if settings.points <= max_pts:
             standby_settings = replace(settings, standby=True)
-            if self._active_settings != standby_settings:
+            if self._aborted_in_flight or self._active_settings != standby_settings:
                 self.configure_sweep(standby_settings)
             self.initiate_sweep()
             return self.read_sweep(timeout=timeout, on_progress=on_progress, abort_check=abort_check)
@@ -575,22 +594,28 @@ class LibreVNA:
                 self._buf_seen += 1
                 if idx > self._buf_last_idx:
                     self._buf_last_idx = idx
-                if idx == self._buf_n - 1 and self._buf_seen >= self._buf_n:
-                    sweep = RawSweep(
-                        frequencies_hz=self._buf_freq.copy(),
-                        s11=self._buf_s11.copy(),
-                        s21=self._buf_s21.copy(),
-                        s12=self._buf_s12.copy(),
-                        s22=self._buf_s22.copy(),
-                        duration_s=max(0.0, time.monotonic() - self._sweep_start_t),
-                        power_dbm=self._active_settings.power_dbm,
-                        excited_ports=self._active_settings.excited_ports,
-                    )
-                    self._buf_seen = 0
-                    self._buf_last_idx = -1
-                    if self._completed.full():
-                        try:
-                            self._completed.get_nowait()
-                        except queue.Empty:
-                            pass
-                    self._completed.put_nowait(sweep)
+                if idx == self._buf_n - 1:
+                    if self._buf_seen >= self._buf_n:
+                        sweep = RawSweep(
+                            frequencies_hz=self._buf_freq.copy(),
+                            s11=self._buf_s11.copy(),
+                            s21=self._buf_s21.copy(),
+                            s12=self._buf_s12.copy(),
+                            s22=self._buf_s22.copy(),
+                            duration_s=max(0.0, time.monotonic() - self._sweep_start_t),
+                            power_dbm=self._active_settings.power_dbm,
+                            excited_ports=self._active_settings.excited_ports,
+                        )
+                        self._buf_seen = 0
+                        self._buf_last_idx = -1
+                        if self._completed.full():
+                            try:
+                                self._completed.get_nowait()
+                            except queue.Empty:
+                                pass
+                        self._completed.put_nowait(sweep)
+                    else:
+                        # Final sweep point arrived with dropped/stale earlier point(s): signal fast retry
+                        self._buf_seen = 0
+                        self._buf_last_idx = -1
+                        self._incomplete_event.set()

@@ -73,6 +73,7 @@ class FakeUSBTransport:
         self._sweep_cfg = None
         self.seen_commands: list[PacketType] = []
         self.inject_stale_before_ack = False
+        self.drop_point_once: int | None = None
 
     @property
     def is_open(self) -> bool:
@@ -109,7 +110,11 @@ class FakeUSBTransport:
         f0, f1, pts, cdbm, log_sw, excited = self._sweep_cfg
         freqs = np.geomspace(max(1, f0), f1, pts) if log_sw else np.linspace(f0, f1, pts)
         buf = bytearray()
+        drop_idx = self.drop_point_once
+        self.drop_point_once = None
         for i, f in enumerate(freqs):
+            if drop_idx is not None and i == drop_idx:
+                continue
             phase = -2.0 * math.pi * f * 1e-9
             s11 = 0.25 * complex(math.cos(phase), math.sin(phase))
             s21 = 0.80 * complex(math.cos(phase * 2), math.sin(phase * 2))
