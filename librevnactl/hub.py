@@ -10,19 +10,34 @@ import numpy as np
 from . import mathlib
 from .control import MAX_MEMORIES, OPERATIONS, describe_change, sweep_snapshot, validate_request
 from .errors import ControlError, control_error
+from .librecal import LibreCAL, list_librecal_devices, probe_librecal_status
+from .library import default_cal_filename
 from .protocol import utc_now
 
 QUIET = frozenset({"lock", "unlock", "take"})
 
 
 class Hub:
-    def __init__(self, store, library, device_submit, *, pipeline=None, session=None, extra: dict | None = None):
+    def __init__(
+        self,
+        store,
+        library,
+        device_submit,
+        *,
+        pipeline=None,
+        session=None,
+        extra: dict | None = None,
+        librecal_factory=LibreCAL,
+        librecal_list_fn=list_librecal_devices,
+    ):
         self.store = store
         self.library = library
         self.device_submit = device_submit
         self.pipeline = pipeline
         self.session = session
         self.extra = extra or {}
+        self.librecal_factory = librecal_factory
+        self.librecal_list_fn = librecal_list_fn
 
     def submit(
         self,
@@ -90,6 +105,55 @@ class Hub:
         if operation == "cal_info":
             return store.report()["calibration"]
 
+        if operation == "cal_setup":
+            setup = params["setup"].strip()
+            save_file = bool(params.get("save_file", True))
+            saved_path: str | None = None
+            if self.pipeline is not None:
+                prev_setup = self.pipeline.cal_setup
+                self.pipeline.rename_cal_setup(setup)
+                cal_info = self.pipeline.cal.info()
+                if save_file and cal_info.get("active"):
+                    cal_json = self.pipeline.export_cal_json(indent=1, prev_setup=prev_setup)
+                    src = self.pipeline.cal_source
+                    if src and Path(src).is_file():
+                        dest = self.library.save_cal_json(src, cal_json, replace=True)
+                        saved_path = str(dest)
+                    elif setup:
+                        s = store.settings
+                        fname = default_cal_filename(
+                            cal_info.get("type") or "SOLT",
+                            cal_info.get("ports") or s.get("excited_ports") or [1, 2],
+                            cal_info.get("start_hz") if cal_info.get("start_hz") is not None else s.get("start_hz", 0),
+                            cal_info.get("stop_hz") if cal_info.get("stop_hz") is not None else s.get("stop_hz", 0),
+                            cal_info.get("points") or s.get("points", 501),
+                            setup_name=setup,
+                        )
+                        dest = self.library.save_cal_json(fname, cal_json, replace=True)
+                        self.pipeline.cal_source = str(dest)
+                        saved_path = str(dest)
+                store.update_calibration(self.pipeline.cal_state())
+                if self.session is not None and self.session.enabled:
+                    cal_file = self.pipeline.cal_source
+                    if cal_info.get("active") and not (cal_file and Path(cal_file).is_file()):
+                        auto = self.session.save_auto_cal(self.pipeline.export_cal_json(indent=1, prev_setup=prev_setup))
+                        if auto is not None:
+                            cal_file = str(auto)
+                    cal_snap = {
+                        "enabled": bool(self.pipeline.cal_enabled),
+                        "file": cal_file,
+                        "calkit": self.pipeline.calkit_source,
+                        "setup": self.pipeline.cal_setup,
+                        "params": self.pipeline.cal_params,
+                    }
+                    self.session.save_sections(calibration=cal_snap)
+            else:
+                store.update_calibration({"setup": setup})
+            res = dict(store.report()["calibration"])
+            if saved_path:
+                res["saved"] = saved_path
+            return res
+
         if operation == "cal_list":
             return {"calibrations": self.library.calibrations()}
 
@@ -100,7 +164,7 @@ class Hub:
         if operation == "cal_export_json":
             if self.pipeline is None:
                 raise ControlError("no_data", "no calibration pipeline available")
-            return {"json": self.pipeline.cal.to_json(indent=1)}
+            return {"json": self.pipeline.export_cal_json(indent=1)}
 
         if operation == "cal_error_terms":
             if self.pipeline is None:
@@ -109,6 +173,16 @@ class Hub:
 
         if operation == "calkit_list":
             return {"calkits": self.library.calkits()}
+
+        if operation == "librecal_list":
+            return {"devices": self.librecal_list_fn()}
+
+        if operation == "librecal_status":
+            return probe_librecal_status(
+                serial=params.get("serial"),
+                factory=self.librecal_factory,
+                list_devices_fn=self.librecal_list_fn,
+            )
 
         if operation == "presets":
             return {"presets": self.library.presets()}

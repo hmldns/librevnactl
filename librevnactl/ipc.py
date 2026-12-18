@@ -117,9 +117,9 @@ class Client:
         self.lock = lock
         self.writes = writes
 
-    def _connect(self) -> socket.socket:
+    def _connect(self, timeout: float | None = None) -> socket.socket:
         conn = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-        conn.settimeout(self.timeout)
+        conn.settimeout(self.timeout if timeout is None else timeout)
         try:
             conn.connect(str(self.endpoint.socket))
         except (FileNotFoundError, ConnectionRefusedError) as exc:
@@ -130,23 +130,31 @@ class Client:
             raise control_error(exc) from exc
         return conn
 
-    def _request(self, operation: str, params: dict | None) -> dict:
+    def _request(self, operation: str, params: dict | None, *, timeout: float | None = None) -> dict:
         req = {
             "v": VERSION,
             "id": uuid.uuid4().hex,
             "op": operation,
             "params": params or {},
-            "timeout": self.timeout,
+            "timeout": self.timeout if timeout is None else timeout,
             "actor": self.actor,
         }
         if self.lock:
             req["lock"] = self.lock
         return req
 
-    def request(self, operation: str, params: dict | None = None) -> dict:
-        req = self._request(operation, params)
+    def request(self, operation: str, params: dict | None = None, *, timeout: float | None = None) -> dict:
+        eff_timeout = timeout
+        if eff_timeout is None:
+            if operation == "cal_librecal":
+                eff_timeout = max(self.timeout, 3600.0)
+            elif operation in ("librecal_detect_ports", "cal_measure", "deembed_autofit", "sweep"):
+                eff_timeout = max(self.timeout, 180.0)
+            else:
+                eff_timeout = self.timeout
+        req = self._request(operation, params, timeout=eff_timeout)
         packet = encode_message(req)
-        conn = self._connect()
+        conn = self._connect(timeout=eff_timeout + 5.0)
         try:
             with conn, conn.makefile("rb") as src:
                 conn.sendall(packet)

@@ -13,6 +13,7 @@ import sys
 import tempfile
 
 from .errors import ControlError
+from .librecal import list_librecal_devices
 from .usb import list_devices
 
 RULES_DIRECTORY = Path("/etc/udev/rules.d")
@@ -85,7 +86,7 @@ def _install_file(rule: AccessRule, destination: Path) -> None:
 
 def install_rule(rule: AccessRule) -> dict:
     if os.geteuid() != 0:
-        command = shlex.join(["sudo", sys.executable, "-m", "librevnactl", "permissions", "install",
+        command = shlex.join(["sudo", sys.executable, "-B", "-m", "librevnactl", "permissions", "install",
                               "--user", rule.username])
         raise ControlError("permission", f"installing a udev rule requires administrator privileges; run: {command}")
     if not os.access(SETFACL, os.X_OK):
@@ -105,14 +106,21 @@ def install_rule(rule: AccessRule) -> dict:
     applied_to = []
     try:
         _run([udevadm, "control", "--reload-rules"])
-        for dev in list_devices():
-            if not dev["candidate"] or not dev.get("devnode"):
-                continue
-            syspath = _run([udevadm, "info", "--query=path", f"--name={dev['devnode']}"]).stdout.strip()
+        nodes: list[str] = [
+            dev["devnode"]
+            for dev in list_devices()
+            if dev["candidate"] and dev.get("devnode")
+        ]
+        for caldev in list_librecal_devices():
+            for node in (caldev.get("devnode"), caldev.get("tty")):
+                if node and node not in nodes:
+                    nodes.append(node)
+        for node in nodes:
+            syspath = _run([udevadm, "info", "--query=path", f"--name={node}"]).stdout.strip()
             if not syspath.startswith("/devices/") or "\n" in syspath or ".." in syspath.split("/"):
                 raise ControlError("udev", f"unexpected sysfs device path: {syspath!r}")
             _run([udevadm, "trigger", "--action=change", "--settle", f"/sys{syspath}"])
-            applied_to.append(dev["devnode"])
+            applied_to.append(node)
     except ControlError as exc:
         raise ControlError(exc.code, f"rule installed at {destination}, but activation failed: {exc}") from exc
     return {"rule_file": str(destination), "user": rule.username, "uid": rule.uid, "applied_to": applied_to}

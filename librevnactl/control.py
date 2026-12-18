@@ -13,7 +13,13 @@ from . import mathlib
 from .config import AppConfig, load_config
 from .driver import RawProgress, RawSweep
 from .errors import ControlError
-from .library import Library, check_name
+from .librecal import (
+    SETTLE_SECONDS as LIBRECAL_SETTLE_SECONDS,
+    STANDARDS as LIBRECAL_STANDARDS,
+    LibreCAL,
+    build_librecal_calkit,
+)
+from .library import Library, check_name, default_cal_filename, embed_cal_metadata, extract_cal_metadata
 from .session import SessionStore
 from .protocol import (
     DEFAULT_MAX_DWELL_US,
@@ -30,6 +36,7 @@ from .protocol import (
     parse_ifbw,
     parse_power_dbm,
     parse_time_s,
+    utc_now,
 )
 
 
@@ -88,13 +95,20 @@ OPERATIONS: dict[str, Op] = {
     "preset_apply": _op(("name",), control=True, write=True),
     "apply_config": _op(("path",), control=True, write=True),
     "cal_measure": _op(("type", "port", "port1", "port2", "sweeps", "standard_id", "append", "reverse_standard"), control=True),
-    "cal_compute": _op(("type", "ports"), control=True),
+    "cal_compute": _op(("type", "ports", "setup"), control=True),
     "cal_load": _op(("name", "path", "adopt_sweep"), control=True, write=True),
     "cal_load_json": _op(("json", "source", "adopt_sweep"), control=True, write=True),
-    "cal_save": _op(("name", "path", "replace"), control=True),
+    "cal_save": _op(("name", "path", "replace", "setup"), control=True),
     "cal_enable": _op(("enabled",), control=True),
     "cal_clear": _op(control=True),
     "cal_calkit_load": _op(("name", "path"), control=True),
+    "cal_librecal": _op((
+        "serial", "coeff_set", "port1", "port2", "sweeps", "setup",
+        "start", "stop", "points", "ifbw", "power_dbm",
+        "allow_unstable_temp", "include_isolation", "save", "save_name", "replace",
+    ), control=True, write=True),
+    "librecal_detect_ports": _op(("serial",), control=True),
+    "librecal_port": _op(("serial", "port", "standard", "dest", "reset"), control=True),
     "deembed_set": _op((
         "port1_delay", "port1_dc_loss_db", "port1_loss_db", "port1_ref_freq",
         "port2_delay", "port2_dc_loss_db", "port2_loss_db", "port2_ref_freq",
@@ -108,11 +122,14 @@ OPERATIONS: dict[str, Op] = {
     "latest": _op(("raw",), local=True),
     "acquire": _op(("running",), local=True, control=True),
     "cal_info": _op(local=True),
+    "cal_setup": _op(("setup", "save_file"), local=True, control=True),
     "cal_list": _op(local=True),
     "cal_delete": _op(("name",), local=True, control=True),
     "cal_export_json": _op(local=True),
     "cal_error_terms": _op(local=True),
     "calkit_list": _op(local=True),
+    "librecal_list": _op(local=True),
+    "librecal_status": _op(("serial",), local=True),
     "presets": _op(local=True),
     "preset_save": _op(("name", "description", "replace", "view"), local=True, control=True),
     "preset_delete": _op(("name",), local=True, control=True),
@@ -188,9 +205,18 @@ def validate_request(operation: str, params) -> None:
     _number(params, "averaging", 1, 64, integer=True)
     _number(params, "sweeps", 1, 32, integer=True)
     for bname in ("log_sweep", "suppress_peaks", "fixed_power", "harmonic", "raw", "enabled",
-                  "running", "replace", "append", "reverse_standard", "reset"):
+                  "running", "replace", "append", "reverse_standard", "reset",
+                  "allow_unstable_temp", "include_isolation", "save", "save_file"):
         if bname in spec.params:
             _bool(params, bname)
+    if "setup" in spec.params and params.get("setup") is not None:
+        setup_val = params["setup"]
+        if not isinstance(setup_val, str):
+            raise ControlError("invalid_argument", "setup must be a string")
+        if len(setup_val.strip()) > 120:
+            raise ControlError("invalid_argument", "setup must be at most 120 characters")
+        if any(ord(c) < 32 or ord(c) == 127 for c in setup_val):
+            raise ControlError("invalid_argument", "setup cannot contain control characters")
     if "excited_ports" in spec.params and params.get("excited_ports") is not None:
         ep = params["excited_ports"]
         if not isinstance(ep, list) or not ep or any(p not in (1, 2) for p in ep):
@@ -225,6 +251,31 @@ def validate_request(operation: str, params) -> None:
             raise ControlError("invalid_argument", "ports must be a subset of [1, 2]")
     if operation == "cal_enable" and type(params.get("enabled")) is not bool:
         raise ControlError("invalid_argument", "enabled must be true or false")
+    if operation == "cal_setup" and params.get("setup") is None:
+        raise ControlError("invalid_argument", "setup string is required (pass empty string to clear)")
+    if operation == "cal_librecal":
+        for pname in ("port1", "port2"):
+            val = params.get(pname)
+            if val is None or val in ("auto", "unused", "off", "none", 0):
+                continue
+            if isinstance(val, bool) or not isinstance(val, int) or not 1 <= val <= 4:
+                raise ControlError("invalid_argument", f"{pname} must be 1..4, 'auto', or 'unused'")
+        if params.get("coeff_set") is not None and (not isinstance(params["coeff_set"], str) or not params["coeff_set"].strip()):
+            raise ControlError("invalid_argument", "coeff_set must be a non-empty string")
+    if operation == "librecal_port":
+        if not params.get("reset"):
+            _number(params, "port", 1, 4, integer=True)
+            if params.get("port") is None:
+                raise ControlError("invalid_argument", "port (1..4) is required unless reset=true")
+            std = str(params.get("standard") or "").strip().upper()
+            if std == "THRU":
+                std = "THROUGH"
+            if std not in LIBRECAL_STANDARDS:
+                raise ControlError("invalid_argument", f"standard must be one of {', '.join(LIBRECAL_STANDARDS)}")
+            if std == "THROUGH":
+                _number(params, "dest", 1, 4, integer=True)
+                if params.get("dest") is None or params.get("dest") == params.get("port"):
+                    raise ControlError("invalid_argument", "THROUGH requires a distinct dest port (1..4)")
     if operation == "acquire" and type(params.get("running")) is not bool:
         raise ControlError("invalid_argument", "running must be true or false")
     if operation == "deembed_set":
@@ -317,6 +368,37 @@ def describe_change(operation: str, params: dict) -> str:
     return f"{operation} " + " ".join(f"{k}={v}" for k, v in shown.items()) if shown else operation
 
 
+def build_cal_params(
+    settings: dict,
+    *,
+    source: str = "manual",
+    sweeps_per_standard: int | None = None,
+    librecal: dict | None = None,
+) -> dict:
+    """Build a structured snapshot of sweep & calibration parameters saved alongside a `.cal`."""
+    params: dict = {
+        "source": source,
+        "created_utc": utc_now(),
+        "start_hz": int(settings.get("start_hz", 0)),
+        "stop_hz": int(settings.get("stop_hz", 0)),
+        "points": int(settings.get("points", 0)),
+        "ifbw_hz": int(settings.get("ifbw_hz", 0)),
+        "power_dbm": float(settings.get("power_dbm", 0.0)),
+        "dwell_us": int(settings.get("dwell_us", 0)),
+        "excited_ports": [int(p) for p in (settings.get("excited_ports") or [1, 2])],
+        "log_sweep": bool(settings.get("log_sweep", False)),
+        "suppress_peaks": bool(settings.get("suppress_peaks", True)),
+        "fixed_power": bool(settings.get("fixed_power", True)),
+        "harmonic": bool(settings.get("harmonic", False)),
+        "averaging": int(settings.get("averaging", 1)),
+    }
+    if sweeps_per_standard is not None:
+        params["sweeps_per_standard"] = int(sweeps_per_standard)
+    if librecal is not None:
+        params["librecal"] = dict(librecal)
+    return params
+
+
 class ProcessingPipeline:
     """Owns compiled C++17 NativeCalibration, rolling complex averaging, and de-embedding."""
 
@@ -325,6 +407,9 @@ class ProcessingPipeline:
         self.cal_enabled = False
         self.cal_source: str | None = None
         self.calkit_source: str | None = None
+        self.cal_setup: str = ""
+        self.cal_params: dict | None = None
+        self.auto_cal: dict | None = None
         self.deembed = {
             "port1": {"delay_s": 0.0, "dc_loss_db": 0.0, "loss_db": 0.0, "ref_freq_hz": 0.0},
             "port2": {"delay_s": 0.0, "dc_loss_db": 0.0, "loss_db": 0.0, "ref_freq_hz": 0.0},
@@ -337,6 +422,40 @@ class ProcessingPipeline:
     def reset_averaging(self) -> None:
         self._avg_buf.clear()
         self._avg_grid = None
+
+    def rename_cal_setup(self, new_setup: str) -> str:
+        """Update the active calibration's setup name and cleanly update in-memory calkit Description."""
+        old_setup = self.cal_setup
+        clean = (new_setup or "").strip()
+        self.cal_setup = clean
+        try:
+            ck = self.cal.get_calkit()
+            if isinstance(ck, dict):
+                desc = str(ck.get("Description") or "").strip()
+                if old_setup:
+                    if desc.startswith(f"{old_setup} | "):
+                        desc = desc[len(old_setup) + 3 :].strip()
+                    elif desc == f"Setup: {old_setup}":
+                        desc = ""
+                elif desc.startswith("Setup: ") and " | " not in desc:
+                    desc = ""
+                if clean:
+                    ck["Description"] = f"Setup: {clean}" if not desc else f"{clean} | {desc}"
+                else:
+                    ck["Description"] = desc
+                self.cal.set_calkit(ck)
+        except Exception:
+            pass
+        return clean
+
+    def export_cal_json(self, *, indent: int = 1, prev_setup: str = "") -> str:
+        return embed_cal_metadata(
+            self.cal.to_json(indent=indent),
+            setup=self.cal_setup,
+            params=self.cal_params,
+            prev_setup=prev_setup,
+            indent=indent,
+        )
 
     def cal_state(self, frequencies: np.ndarray | None = None) -> dict:
         info = self.cal.info()
@@ -351,6 +470,9 @@ class ProcessingPipeline:
             "type": info.get("type", "None"),
             "ports": info.get("ports", []),
             "interpolation": interp,
+            "setup": self.cal_setup,
+            "params": self.cal_params,
+            "auto_cal": self.auto_cal,
             "info": info,
         }
 
@@ -497,12 +619,14 @@ class Controller:
         library: Library,
         pipeline: ProcessingPipeline | None = None,
         session: SessionStore | None = None,
+        librecal_factory=LibreCAL,
     ):
         self.device = device
         self.store = store
         self.library = library
         self.pipeline = pipeline or ProcessingPipeline()
         self.session = session or SessionStore(enabled=False)
+        self.librecal_factory = librecal_factory
         self._auto_cal_path: Path | None = None
         self._hw_configured = False
 
@@ -520,7 +644,7 @@ class Controller:
             elif not save_cal_blob and self._auto_cal_path is not None and self._auto_cal_path.is_file():
                 cal_file = str(self._auto_cal_path)
             else:
-                saved = self.session.save_auto_cal(self.pipeline.cal.to_json(indent=1))
+                saved = self.session.save_auto_cal(self.pipeline.export_cal_json(indent=1))
                 self._auto_cal_path = saved
                 if saved is not None:
                     cal_file = str(saved)
@@ -530,6 +654,8 @@ class Controller:
             "enabled": bool(self.pipeline.cal_enabled),
             "file": cal_file,
             "calkit": self.pipeline.calkit_source,
+            "setup": self.pipeline.cal_setup,
+            "params": self.pipeline.cal_params,
         }
         self.session.save_sections(
             sweep=sweep_snap,
@@ -739,6 +865,10 @@ class Controller:
         elif isinstance(saved.get("calibration"), dict):
             from_saved_cal = True
             sc = saved["calibration"]
+            if isinstance(sc.get("setup"), str):
+                self.pipeline.cal_setup = sc["setup"].strip()
+            if isinstance(sc.get("params"), dict):
+                self.pipeline.cal_params = dict(sc["params"])
             if sc.get("file"):
                 cand = Path(str(sc["file"]))
                 if cand.is_file():
@@ -754,7 +884,13 @@ class Controller:
         if cal_file_to_load is not None:
             try:
                 cal_path = self.library.resolve_cal_path(cal_file_to_load)
-                info = self.pipeline.cal.load_file(cal_path)
+                raw_cal_text = cal_path.read_text(encoding="utf-8")
+                info = self.pipeline.cal.from_json(raw_cal_text)
+                file_setup, file_params = extract_cal_metadata(raw_cal_text)
+                if file_setup:
+                    self.pipeline.cal_setup = file_setup
+                if file_params is not None:
+                    self.pipeline.cal_params = file_params
                 self.pipeline.cal_source = str(cal_path)
                 self.pipeline.cal_enabled = bool(cal_enabled_target and info.get("active"))
                 adopt_mode = app_config.calibration.adopt_sweep
@@ -831,12 +967,28 @@ class Controller:
         self.store.update_hardware_status(st)
         return st
 
-    def _measure_averaged_raw(self, settings: SweepSettings, sweeps: int = 1) -> RawSweep:
+    def _measure_averaged_raw(self, settings: SweepSettings, sweeps: int = 1, *, on_progress=None) -> RawSweep:
         acc_11 = acc_21 = acc_12 = acc_22 = None
         freqs = None
         total_dur = 0.0
-        for _ in range(max(1, sweeps)):
-            raw = self.device.sweep_once(settings)
+        n_sweeps = max(1, sweeps)
+        for sw_idx in range(n_sweeps):
+            last_emit = 0.0
+            if on_progress is not None:
+                on_progress(sw_idx + 1, n_sweeps, 0.0)
+
+            def _chunk_cb(chunk: RawProgress, _idx: int = sw_idx) -> None:
+                nonlocal last_emit
+                now = time.monotonic()
+                if now - last_emit < 0.2:
+                    return
+                last_emit = now
+                frac = float(chunk.offset + len(chunk.frequencies_hz)) / max(1, int(chunk.total_points))
+                on_progress(_idx + 1, n_sweeps, max(0.0, min(1.0, frac)))
+
+            raw = self.device.sweep_once(settings, on_progress=_chunk_cb if on_progress is not None else None)
+            if on_progress is not None:
+                on_progress(sw_idx + 1, n_sweeps, 1.0)
             total_dur += raw.duration_s
             if freqs is None:
                 freqs = raw.frequencies_hz
@@ -850,7 +1002,7 @@ class Controller:
                 acc_12 += raw.s12
                 acc_22 += raw.s22
         assert freqs is not None
-        n = float(max(1, sweeps))
+        n = float(n_sweeps)
         return RawSweep(
             frequencies_hz=freqs,
             s11=acc_11 / n,
@@ -933,10 +1085,13 @@ class Controller:
             return self._cal_measure(params)
 
         if operation == "cal_compute":
+            if params.get("setup") is not None:
+                self.pipeline.rename_cal_setup(params["setup"])
             ports = params.get("ports") or list(self.store.settings.get("excited_ports", [1, 2]))
             info = self.pipeline.cal.compute(params["type"], ports)
             self.pipeline.cal_source = None
             self.pipeline.cal_enabled = bool(info.get("active"))
+            self.pipeline.cal_params = build_cal_params(self.store.settings, source="manual")
             self.store.update_calibration(self.pipeline.cal_state())
             self._persist_state(save_cal_blob=True)
             return self.store.calibration
@@ -958,13 +1113,26 @@ class Controller:
             return res
 
         if operation == "cal_save":
+            if params.get("setup") is not None:
+                self.pipeline.rename_cal_setup(params["setup"])
             target = params.get("path") or params.get("name")
             if not target:
-                raise ControlError("invalid_argument", "provide name or path")
+                info = self.pipeline.cal.info()
+                s = self.store.settings
+                target = default_cal_filename(
+                    info.get("type") or "SOLT",
+                    info.get("ports") or s.get("excited_ports") or [1, 2],
+                    info.get("start_hz") if info.get("start_hz") is not None else s.get("start_hz", 0),
+                    info.get("stop_hz") if info.get("stop_hz") is not None else s.get("stop_hz", 0),
+                    info.get("points") or s.get("points", 501),
+                    setup_name=self.pipeline.cal_setup,
+                )
             serial = (self.store.device or {}).get("serial") or ""
             if serial:
                 self.pipeline.cal.set_device_serial(serial)
-            dest = self.library.save_cal_json(target, self.pipeline.cal.to_json(indent=1),
+            if self.pipeline.cal_params is None:
+                self.pipeline.cal_params = build_cal_params(self.store.settings, source="manual")
+            dest = self.library.save_cal_json(target, self.pipeline.export_cal_json(indent=1),
                                               replace=bool(params.get("replace", False)))
             self.pipeline.cal_source = str(dest)
             self.store.update_calibration(self.pipeline.cal_state())
@@ -983,6 +1151,7 @@ class Controller:
             self.pipeline.cal.clear()
             self.pipeline.cal_enabled = False
             self.pipeline.cal_source = None
+            self.pipeline.cal_params = None
             self._auto_cal_path = None
             self.store.update_calibration(self.pipeline.cal_state())
             self._persist_state()
@@ -998,6 +1167,15 @@ class Controller:
             self.store.update_calibration(self.pipeline.cal_state())
             self._persist_state()
             return self.pipeline.cal.get_calkit()
+
+        if operation == "librecal_port":
+            return self._librecal_port(params)
+
+        if operation == "librecal_detect_ports":
+            return self._librecal_detect_ports(params)
+
+        if operation == "cal_librecal":
+            return self._cal_librecal(params)
 
         if operation == "deembed_set":
             if params.get("reset"):
@@ -1180,6 +1358,9 @@ class Controller:
 
     def _load_cal_text(self, json_text: str, source: str, *, adopt: bool) -> dict:
         info = self.pipeline.cal.from_json(json_text)
+        file_setup, file_params = extract_cal_metadata(json_text)
+        self.pipeline.cal_setup = file_setup
+        self.pipeline.cal_params = file_params
         self.pipeline.cal_source = source
         self.pipeline.cal_enabled = bool(info.get("active"))
         if adopt and info.get("active") and info.get("start_hz") is not None:
@@ -1198,3 +1379,352 @@ class Controller:
             self.pipeline.reset_averaging()
         self.store.update_calibration(self.pipeline.cal_state())
         return self.store.calibration
+
+    def _set_auto_cal_progress(self, phase: str, step: int, total: int, message: str) -> None:
+        pct = int(round(100.0 * max(0, min(step, total)) / max(1, total)))
+        self.pipeline.auto_cal = {
+            "running": True,
+            "phase": phase,
+            "step": step,
+            "total": total,
+            "percent": pct,
+            "message": message,
+        }
+        self.store.update_calibration(self.pipeline.cal_state())
+
+    @staticmethod
+    def _settle_librecal(caldev) -> None:
+        delay = float(getattr(caldev, "settle_seconds", LIBRECAL_SETTLE_SECONDS))
+        if delay > 0:
+            time.sleep(delay)
+
+    def _detect_librecal_ports_connected(self, caldev) -> tuple[dict[int, int], dict[str, list[float]]]:
+        """Upstream LibreVNA-GUI determineAutoPorts: baseline all-OPEN, then toggle each LibreCAL port to SHORT."""
+        n_cal = int(caldev.num_ports)
+        limits = self._limits()
+        f_lo = max(100_000, int(limits.get("min_hz", 0)))
+        f_hi = min(int(limits.get("max_hz", DEFAULT_MAX_HZ)), max(f_lo + 900_000, 1_000_000))
+        pwr = min(0.0, float(limits.get("max_power_dbm", DEFAULT_MAX_POWER_DBM)))
+        probe_cfg = SweepSettings(
+            f_start=f_lo,
+            f_stop=f_hi,
+            points=5,
+            if_bandwidth=1000,
+            power_dbm=pwr,
+            standby=True,
+            suppress_peaks=True,
+            fixed_power=True,
+            log_sweep=False,
+            excited_ports=(1, 2),
+            dwell_time_us=0,
+        )
+
+        for p in range(1, n_cal + 1):
+            caldev.set_port(p, "OPEN")
+        self._settle_librecal(caldev)
+        baseline = self._measure_averaged_raw(probe_cfg, 1)
+
+        devs: dict[str, list[float]] = {"port1": [], "port2": []}
+        try:
+            for p in range(1, n_cal + 1):
+                if p > 1:
+                    caldev.set_port(p - 1, "OPEN")
+                caldev.set_port(p, "SHORT")
+                self._settle_librecal(caldev)
+                meas = self._measure_averaged_raw(probe_cfg, 1)
+                devs["port1"].append(round(float(np.mean(np.abs(meas.s11 - baseline.s11))), 4))
+                devs["port2"].append(round(float(np.mean(np.abs(meas.s22 - baseline.s22))), 4))
+        finally:
+            caldev.reset_ports()
+
+        min_dev = 0.25
+        detected: dict[int, int] = {}
+        for vna_p, key in ((1, "port1"), (2, "port2")):
+            vals = devs[key]
+            best_idx = max(range(len(vals)), key=lambda i: vals[i]) if vals else -1
+            if best_idx >= 0 and vals[best_idx] > min_dev:
+                detected[vna_p] = best_idx + 1
+            else:
+                detected[vna_p] = 0
+        return detected, devs
+
+    def _librecal_port(self, params: dict) -> dict:
+        with self.librecal_factory(serial=params.get("serial")) as caldev:
+            if params.get("reset"):
+                caldev.reset_ports()
+            else:
+                caldev.set_port(int(params["port"]), str(params["standard"]), dest=params.get("dest"))
+            self._settle_librecal(caldev)
+            return {
+                "serial": caldev.serial,
+                "port_states": caldev.port_states(),
+            }
+
+    def _librecal_detect_ports(self, params: dict) -> dict:
+        with self.librecal_factory(serial=params.get("serial")) as caldev:
+            detected, devs = self._detect_librecal_ports_connected(caldev)
+            serial = caldev.serial
+        # Restore active VNA sweep config after low-frequency probe
+        try:
+            sw = self._current_sweep_settings(standby=True)
+            if sw.points <= self._limits()["max_points"]:
+                self.device.configure_sweep(sw)
+        except Exception:
+            pass
+        return {
+            "serial": serial,
+            "port1": detected[1] or "unused",
+            "port2": detected[2] or "unused",
+            "deviations": devs,
+        }
+
+    @staticmethod
+    def _parse_cal_port_arg(val, default: int) -> int:
+        if val is None:
+            return default
+        if val == "auto":
+            return -1
+        if val in ("unused", "off", "none", 0):
+            return 0
+        return int(val)
+
+    def _cal_librecal(self, params: dict) -> dict:
+        coeff_set = str(params.get("coeff_set") or "FACTORY").strip()
+        sweeps = int(params.get("sweeps") or 3)
+        allow_unstable = bool(params.get("allow_unstable_temp", False))
+        include_iso = bool(params.get("include_isolation", False))
+        save_flag = bool(params.get("save", True))
+        replace_flag = bool(params.get("replace", True))
+        # Explicit setup for this new calibration (never silently inherits an unrelated loaded cal's setup)
+        setup_name = str(params.get("setup") or "").strip()
+
+        p1_req = self._parse_cal_port_arg(params.get("port1"), 1)
+        p2_req = self._parse_cal_port_arg(params.get("port2"), 2)
+        if p1_req == 0 and p2_req == 0:
+            raise ControlError("invalid_argument", "at least one VNA port must be assigned to a LibreCAL port")
+        if p1_req > 0 and p2_req > 0 and p1_req == p2_req:
+            raise ControlError("invalid_argument", f"LibreCAL port {p1_req} cannot be assigned to both VNA ports")
+
+        # Resolve optional calibration grid overrides (start/stop/points/ifbw/power_dbm)
+        cal_grid_settings = dict(self.store.settings)
+        rng = resolve_range(params, cal_grid_settings)
+        grid_changed = False
+        if rng is not None:
+            cal_grid_settings["start_hz"], cal_grid_settings["stop_hz"] = rng
+            cal_grid_settings["preset"] = None
+            grid_changed = True
+        if params.get("points") is not None:
+            cal_grid_settings["points"] = int(params["points"])
+            grid_changed = True
+        if params.get("ifbw") is not None:
+            cal_grid_settings["ifbw_hz"] = parse_ifbw(params["ifbw"])
+            grid_changed = True
+        if params.get("power_dbm") is not None:
+            cal_grid_settings["power_dbm"] = parse_power_dbm(params["power_dbm"])
+            grid_changed = True
+        if cal_grid_settings.get("stop_hz", 0) > self._limits()["max_hz"]:
+            cal_grid_settings["harmonic"] = True
+        # Validate target VNA sweep grid before touching LibreCAL
+        self._current_sweep_settings(cal_grid_settings, standby=True)
+
+        saved_path: str | None = None
+        caldev = self.librecal_factory(serial=params.get("serial"))
+        caldev.open()
+        try:
+            self._set_auto_cal_progress("connect", 2, 100, f"Connected to LibreCAL {caldev.serial} · checking temp…")
+            st = caldev.status()
+            if not st["stabilized"] and not allow_unstable:
+                raise ControlError(
+                    "not_ready",
+                    f"LibreCAL is heating ({st['temperature_c']:.1f}°C, heater {st['heater_power_w']:.2f}W); "
+                    "wait until stabilized or pass allow_unstable_temp=true",
+                )
+
+            p1, p2 = p1_req, p2_req
+            if p1 == -1 or p2 == -1:
+                self._set_auto_cal_progress("detect_ports", 6, 100, "Auto-detecting LibreCAL port connections…")
+                detected, _ = self._detect_librecal_ports_connected(caldev)
+                if p1 == -1:
+                    p1 = detected[1]
+                if p2 == -1:
+                    p2 = detected[2]
+
+            port_map: dict[int, int] = {}
+            if p1 > 0:
+                if p1 > caldev.num_ports:
+                    raise ControlError("invalid_argument", f"LibreCAL port1={p1} exceeds {caldev.num_ports} ports")
+                port_map[1] = p1
+            if p2 > 0:
+                if p2 > caldev.num_ports:
+                    raise ControlError("invalid_argument", f"LibreCAL port2={p2} exceeds {caldev.num_ports} ports")
+                port_map[2] = p2
+            if not port_map:
+                raise ControlError("not_found", "auto-port detection found no connected LibreCAL ports")
+            if len(set(port_map.values())) != len(port_map):
+                raise ControlError("invalid_argument", f"duplicate LibreCAL port assignment: {port_map}")
+
+            used_vna_ports = sorted(port_map.keys())
+            used_cal_ports = sorted(port_map.values())
+            is_two_port = len(used_vna_ports) == 2
+
+            if grid_changed:
+                cal_grid_settings["excited_ports"] = list(used_vna_ports)
+                self.store.update_settings(cal_grid_settings)
+
+            self._set_auto_cal_progress(
+                "coefficients", 10, 100,
+                f"Loading LibreCAL {coeff_set} coefficients for port(s) {','.join(str(p) for p in used_cal_ports)}…",
+            )
+
+            def _coeff_progress(done_i: int, tot_i: int, name: str) -> None:
+                pct = 10 + int(round(10.0 * done_i / max(1, tot_i)))
+                self._set_auto_cal_progress(
+                    "coefficients", pct, 100,
+                    f"Loaded {coeff_set} {name} ({done_i}/{tot_i})",
+                )
+
+            coeffs = caldev.load_coefficients(coeff_set, used_cal_ports, on_progress=_coeff_progress)
+
+            calkit_dict, std_ids = build_librecal_calkit(coeffs, setup_name=setup_name, port_map=port_map)
+            self.pipeline.cal.set_calkit(calkit_dict)
+            self.pipeline.cal.clear()
+            self.pipeline.calkit_source = None
+
+            sw_cfg = self._current_sweep_settings({**cal_grid_settings, "excited_ports": used_vna_ports}, standby=True)
+            ts = int(time.time())
+            n_stages = 4 if is_two_port else 3
+
+            def _stage_progress(stage_idx: int, phase: str, label: str):
+                base_pct = 20.0 + (70.0 * stage_idx / n_stages)
+                span_pct = 70.0 / n_stages
+
+                def _cb(sw_i: int, sw_n: int, frac: float) -> None:
+                    stage_frac = ((sw_i - 1) + frac) / max(1, sw_n)
+                    pct = int(round(base_pct + span_pct * stage_frac))
+                    sub = f"sweep {sw_i}/{sw_n}" + (f" · {int(round(frac * 100))}%" if frac > 0.0 and frac < 1.0 else "")
+                    self._set_auto_cal_progress(phase, pct, 100, f"Step {stage_idx + 1}/{n_stages}: {label} ({sub})")
+
+                return _cb
+
+            def _set_all_used(std_name: str) -> None:
+                for cp in used_cal_ports:
+                    caldev.set_port(cp, std_name)
+                self._settle_librecal(caldev)
+
+            # Step 1: OPEN
+            self._set_auto_cal_progress("open", 20, 100, f"Step 1/{n_stages}: Switching to OPEN…")
+            _set_all_used("OPEN")
+            raw_open = self._measure_averaged_raw(sw_cfg, sweeps, on_progress=_stage_progress(0, "open", "OPEN"))
+            for vp, cp in port_map.items():
+                refl = raw_open.s11 if vp == 1 else raw_open.s22
+                self.pipeline.cal.set_oneport("Open", vp, raw_open.frequencies_hz, refl,
+                                              standard_id=std_ids[("Open", cp)], timestamp=ts)
+
+            # Step 2: SHORT
+            self._set_auto_cal_progress("short", int(round(20 + 70 / n_stages)), 100, f"Step 2/{n_stages}: Switching to SHORT…")
+            _set_all_used("SHORT")
+            raw_short = self._measure_averaged_raw(sw_cfg, sweeps, on_progress=_stage_progress(1, "short", "SHORT"))
+            for vp, cp in port_map.items():
+                refl = raw_short.s11 if vp == 1 else raw_short.s22
+                self.pipeline.cal.set_oneport("Short", vp, raw_short.frequencies_hz, refl,
+                                              standard_id=std_ids[("Short", cp)], timestamp=ts)
+
+            # Step 3: LOAD (+ optional Isolation)
+            self._set_auto_cal_progress("load", int(round(20 + 140 / n_stages)), 100, f"Step 3/{n_stages}: Switching to LOAD…")
+            _set_all_used("LOAD")
+            raw_load = self._measure_averaged_raw(sw_cfg, sweeps, on_progress=_stage_progress(2, "load", "LOAD"))
+            for vp, cp in port_map.items():
+                refl = raw_load.s11 if vp == 1 else raw_load.s22
+                self.pipeline.cal.set_oneport("Load", vp, raw_load.frequencies_hz, refl,
+                                              standard_id=std_ids[("Load", cp)], timestamp=ts)
+            if include_iso and is_two_port:
+                self.pipeline.cal.set_isolation_2port(raw_load.frequencies_hz, raw_load.s21, raw_load.s12, timestamp=ts)
+
+            # Step 4: THROUGH (2-port only)
+            if is_two_port:
+                thru_lbl = f"THROUGH P{port_map[1]}↔P{port_map[2]}"
+                self._set_auto_cal_progress("through", int(round(20 + 210 / n_stages)), 100, f"Step 4/4: Switching to {thru_lbl}…")
+                caldev.reset_ports()
+                caldev.set_port(port_map[1], "THROUGH", port_map[2])
+                self._settle_librecal(caldev)
+                raw_thru = self._measure_averaged_raw(sw_cfg, sweeps, on_progress=_stage_progress(3, "through", thru_lbl))
+                lo_p, hi_p = min(port_map[1], port_map[2]), max(port_map[1], port_map[2])
+                self.pipeline.cal.set_twoport(
+                    "Through", 1, 2,
+                    raw_thru.frequencies_hz, raw_thru.s11, raw_thru.s21, raw_thru.s12, raw_thru.s22,
+                    standard_id=std_ids[("Through", lo_p, hi_p)],
+                    timestamp=ts,
+                    reverse_standard=(port_map[1] > port_map[2]),
+                )
+
+            caldev.reset_ports()
+
+            cal_type = "SOLT" if is_two_port else "OSL"
+            self._set_auto_cal_progress("compute", 92, 100, f"Computing {cal_type} error terms…")
+            serial = (self.store.device or {}).get("serial") or ""
+            if serial:
+                self.pipeline.cal.set_device_serial(serial)
+            info = self.pipeline.cal.compute(cal_type, used_vna_ports)
+            self.pipeline.cal_setup = setup_name
+            self.pipeline.cal_source = None
+            self.pipeline.cal_enabled = bool(info.get("active"))
+            librecal_meta = {
+                "serial": caldev.serial,
+                "firmware": caldev.firmware,
+                "coeff_set": coeff_set,
+                "port_map": {f"port{vp}": cp for vp, cp in sorted(port_map.items())},
+                "temperature_c": st["temperature_c"],
+                "stabilized": st["stabilized"],
+                "include_isolation": include_iso and is_two_port,
+            }
+            self.pipeline.cal_params = build_cal_params(
+                self.store.settings,
+                source="librecal",
+                sweeps_per_standard=sweeps,
+                librecal=librecal_meta,
+            )
+            self.pipeline.reset_averaging()
+
+            if save_flag:
+                self._set_auto_cal_progress("save", 96, 100, "Saving format-3 .cal file…")
+                target = params.get("save_name") or default_cal_filename(
+                    cal_type,
+                    used_vna_ports,
+                    info.get("start_hz") if info.get("start_hz") is not None else sw_cfg.f_start,
+                    info.get("stop_hz") if info.get("stop_hz") is not None else sw_cfg.f_stop,
+                    info.get("points") or sw_cfg.points,
+                    setup_name=setup_name,
+                )
+                dest = self.library.save_cal_json(
+                    target,
+                    self.pipeline.export_cal_json(indent=1),
+                    replace=replace_flag,
+                )
+                self.pipeline.cal_source = str(dest)
+                saved_path = str(dest)
+
+            self._persist_state(save_cal_blob=saved_path is None)
+            # Ensure VNA hardware is back on user's current sweep config
+            user_sw = self._current_sweep_settings(standby=True)
+            if user_sw.points <= self._limits()["max_points"]:
+                self.device.configure_sweep(user_sw)
+            self.pipeline.auto_cal = None
+            return {
+                "calibration": self.pipeline.cal_state(),
+                "saved": saved_path,
+                "setup": setup_name,
+                "port_map": {f"port{vp}": cp for vp, cp in sorted(port_map.items())},
+                "librecal": librecal_meta,
+                "params": self.pipeline.cal_params,
+            }
+        finally:
+            try:
+                caldev.reset_ports()
+            except Exception:
+                pass
+            try:
+                caldev.close()
+            except Exception:
+                pass
+            self.pipeline.auto_cal = None
+            self.store.update_calibration(self.pipeline.cal_state())

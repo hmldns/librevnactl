@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from concurrent.futures import Future
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import json
 import os
 from pathlib import Path
@@ -15,8 +15,9 @@ from .control import Controller, ProcessingPipeline
 from .driver import LibreVNA
 from .errors import ControlError, control_error
 from .identity import Identity, presence
+from .librecal import LibreCAL
 from .library import Library
-from .protocol import utc_now
+from .protocol import ReferenceSettings, utc_now
 from .session import SessionStore
 from .state import StateStore
 
@@ -79,6 +80,7 @@ class DeviceWorker:
         log: EventLog | None = None,
         library: Library | None = None,
         session: SessionStore | None = None,
+        librecal_factory=LibreCAL,
     ):
         self.identity = identity
         self.app_config = app_config
@@ -87,6 +89,7 @@ class DeviceWorker:
         self.pipeline = ProcessingPipeline()
         self.timeout = timeout
         self.factory = factory
+        self.librecal_factory = librecal_factory
         self.reconnect = reconnect
         hardware = factory is LibreVNA
         persist = hardware and (app_config.persist_state if app_config is not None else True)
@@ -216,8 +219,9 @@ class DeviceWorker:
             except ControlError:
                 pass
         self.store.identity = self.identity
+        target_loc = self.identity.location if (self.identity.pin_location or not self.identity.serial) else None
         device = self.connecting = self.factory(
-            location=self.identity.location,
+            location=target_loc,
             serial=self.identity.serial,
             timeout=self.timeout,
             trace=self.trace,
@@ -225,15 +229,26 @@ class DeviceWorker:
         try:
             device.open()
             info = device.info()
+            if info.get("location") and info["location"] != self.identity.location:
+                self.identity = replace(self.identity, location=info["location"])
+                self.store.identity = self.identity
             self.store.update_device(info)
             try:
                 self.store.update_hardware_status(device.status())
             except Exception:
                 pass
-            controller = Controller(device, self.store, self.library, self.pipeline, self.session)
+            controller = Controller(
+                device, self.store, self.library, self.pipeline, self.session,
+                librecal_factory=self.librecal_factory,
+            )
             if not self.startup_applied:
                 controller.apply_startup_config(self.app_config)
                 self.startup_applied = True
+            else:
+                ref_in = self.store.settings.get("ref_in", "internal")
+                ref_out = self.store.settings.get("ref_out_hz", 0)
+                if ref_in != "internal" or ref_out != 0:
+                    device.set_reference(ReferenceSettings(ref_in=ref_in, ref_out_hz=ref_out))
         except BaseException:
             device.close()
             raise

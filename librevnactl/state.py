@@ -107,6 +107,9 @@ class StateStore:
             "type": "None",
             "ports": [],
             "interpolation": "none",
+            "setup": "",
+            "params": None,
+            "auto_cal": None,
             "info": None,
         }
         self.deembedding: dict = {

@@ -9,9 +9,10 @@ import re
 import tomllib
 
 from .errors import ControlError
-from .protocol import parse_frequency, parse_ifbw, parse_power_dbm, parse_time_s, utc_now
+from .protocol import format_frequency, parse_frequency, parse_ifbw, parse_power_dbm, parse_time_s, utc_now
 
 NAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}")
+_SETUP_SAFE_RE = re.compile(r"[^A-Za-z0-9._-]+")
 CHARTS = (
     "smith", "s11_db", "swr", "s21_db", "s12_db", "s22_db",
     "s11_phase", "s21_phase", "impedance", "group_delay", "tdr",
@@ -60,6 +61,110 @@ def check_name(name) -> str:
     if not isinstance(name, str) or not NAME_RE.fullmatch(name):
         raise ControlError("invalid_argument", "names must be 1-128 letters, digits, '.', '_' or '-'")
     return name
+
+
+def sanitize_setup_name(setup: str | None) -> str:
+    """Turn a free-form calibration setup label into a clean filename slug (spaces -> '_')."""
+    if not setup:
+        return ""
+    cleaned = _SETUP_SAFE_RE.sub("_", setup.strip()).strip(".-_")
+    cleaned = re.sub(r"_+", "_", cleaned)
+    return cleaned[:48]
+
+
+def default_cal_filename(
+    cal_type: str,
+    ports: list[int] | tuple[int, ...],
+    start_hz: float,
+    stop_hz: float,
+    points: int,
+    *,
+    setup_name: str = "",
+) -> str:
+    """Build a descriptive default `.cal` filename including optional setup slug and sweep grid."""
+    slug = sanitize_setup_name(setup_name)
+    ports_s = "".join(str(int(p)) for p in (ports or [1, 2]))
+    f0 = format_frequency(float(start_hz), 2).replace(".", "_")
+    f1 = format_frequency(float(stop_hz), 2).replace(".", "_")
+    base = f"{cal_type or 'SOLT'}_{ports_s}_{f0}-{f1}_{int(points)}pt.cal"
+    return f"{slug}_{base}" if slug else base
+
+
+def extract_cal_metadata(raw_or_text: dict | str) -> tuple[str, dict | None]:
+    """Extract optional `librevnactl` setup name and calibration params from a format-3 `.cal` JSON."""
+    raw = json.loads(raw_or_text) if isinstance(raw_or_text, str) else raw_or_text
+    if not isinstance(raw, dict):
+        return "", None
+    meta = raw.get("librevnactl")
+    setup = ""
+    params = None
+    if isinstance(meta, dict):
+        if isinstance(meta.get("setup"), str):
+            setup = meta["setup"].strip()
+        if isinstance(meta.get("params"), dict):
+            params = dict(meta["params"])
+    if not setup:
+        calkit = raw.get("calkit")
+        if isinstance(calkit, dict):
+            desc = str(calkit.get("Description") or "").strip()
+            if " | " in desc:
+                head = desc.split(" | ", 1)[0].strip()
+                if head and not head.lower().startswith("default calibration kit"):
+                    setup = head
+            elif desc.startswith("Setup: "):
+                setup = desc.removeprefix("Setup: ").strip()
+    return setup, params
+
+
+def embed_cal_metadata(
+    cal_json: str,
+    *,
+    setup: str = "",
+    params: dict | None = None,
+    prev_setup: str = "",
+    indent: int = 1,
+) -> str:
+    """Attach optional setup name and calibration parameters to format-3 `.cal` JSON cleanly.
+
+    Preserves 100% LibreVNA-GUI format-3 compatibility: standard keys remain untouched,
+    `calkit.Description` reflects the current setup name cleanly (replacing any previous
+    setup prefix rather than stacking), and structured params live under the optional
+    `librevnactl` metadata key (ignored by upstream LibreVNA-GUI on load).
+    """
+    setup_clean = (setup or "").strip()
+    prev_clean = (prev_setup or "").strip()
+    raw = json.loads(cal_json)
+    existing_meta = raw.get("librevnactl") if isinstance(raw.get("librevnactl"), dict) else {}
+    old_setup = prev_clean or (str(existing_meta.get("setup") or "").strip())
+
+    calkit = raw.get("calkit")
+    if isinstance(calkit, dict):
+        desc = str(calkit.get("Description") or "").strip()
+        if old_setup:
+            if desc.startswith(f"{old_setup} | "):
+                desc = desc[len(old_setup) + 3 :].strip()
+            elif desc == f"Setup: {old_setup}":
+                desc = ""
+        elif desc.startswith("Setup: ") and " | " not in desc:
+            desc = ""
+        if setup_clean:
+            if not desc:
+                calkit["Description"] = f"Setup: {setup_clean}"
+            elif not desc.startswith(f"{setup_clean} | ") and desc != f"Setup: {setup_clean}":
+                calkit["Description"] = f"{setup_clean} | {desc}"
+        else:
+            calkit["Description"] = desc
+
+    meta: dict = {}
+    if setup_clean:
+        meta["setup"] = setup_clean
+    if params:
+        meta["params"] = params
+    if meta:
+        raw["librevnactl"] = meta
+    else:
+        raw.pop("librevnactl", None)
+    return json.dumps(raw, indent=indent if indent >= 0 else None, allow_nan=False)
 
 
 def config_dir() -> Path:
@@ -452,6 +557,8 @@ class Library:
                     start_hz = f0 if start_hz is None else max(start_hz, f0)
                     stop_hz = f1 if stop_hz is None else min(stop_hz, f1)
                     n_pts = max(n_pts, len(pts))
+            setup, params = extract_cal_metadata(raw)
+            calkit = raw.get("calkit") if isinstance(raw.get("calkit"), dict) else {}
             return {
                 "name": path.stem,
                 "path": str(path),
@@ -463,6 +570,10 @@ class Library:
                 "stop_hz": stop_hz,
                 "points": n_pts,
                 "measurements": len(meas),
+                "setup": setup,
+                "params": params,
+                "calkit_manufacturer": str(calkit.get("Manufacturer") or ""),
+                "calkit_description": str(calkit.get("Description") or ""),
             }
         except Exception as exc:
             return {"name": path.stem, "path": str(path), "error": str(exc)}

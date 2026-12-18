@@ -20,12 +20,13 @@ import numpy as np
 from . import __version__, mathlib, permissions, touchstone
 from .config import AppConfig, load_config
 from .control import CAL_MEAS_TYPES, CAL_TYPES, WRITES, Controller, ProcessingPipeline
-from .demo import DemoLibreVNA
+from .demo import make_demo_pair
 from .driver import LibreVNA
 from .errors import ControlError, control_error
 from .hub import Hub
 from .identity import Identity, select_identity
 from .ipc import Client, Endpoint, Ownership, Service, ServiceAbsent, known_services
+from .librecal import STANDARDS as LIBRECAL_STANDARDS, LibreCAL, list_librecal_devices, probe_librecal_status
 from .library import Library
 from .protocol import format_frequency, parse_frequency
 from .session import SessionStore
@@ -108,12 +109,26 @@ def _build_app_config(args) -> AppConfig:
     return cfg
 
 
-def _resolve_identity(args) -> tuple[Identity, type]:
+def parse_cal_port_arg(text: str):
+    low = text.strip().lower()
+    if low in ("auto", "unused", "off", "none"):
+        return "auto" if low == "auto" else "unused"
+    try:
+        val = int(low)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError("port mapping must be 1..4, auto, or unused") from exc
+    if not 1 <= val <= 4:
+        raise argparse.ArgumentTypeError("LibreCAL port must be 1..4, auto, or unused")
+    return val
+
+
+def _resolve_runtime(args) -> tuple[Identity, object, object, object]:
     if args.demo:
-        return Identity(location="demo", serial="DEMO00000001", product="Demo LibreVNA"), DemoLibreVNA
+        vna_factory, cal_factory, cal_list_fn, _ = make_demo_pair()
+        return Identity(location="demo", serial="DEMO00000001", product="Demo LibreVNA"), vna_factory, cal_factory, cal_list_fn
     known = [Identity(**item["identity"]) for item in known_services() if isinstance(item.get("identity"), dict)]
     ident = select_identity(location=args.device, serial=args.serial, known=known)
-    return ident, LibreVNA
+    return ident, LibreVNA, LibreCAL, list_librecal_devices
 
 
 class DirectConnection:
@@ -124,6 +139,8 @@ class DirectConnection:
         identity: Identity,
         *,
         factory=LibreVNA,
+        librecal_factory=LibreCAL,
+        librecal_list_fn=list_librecal_devices,
         timeout=2.0,
         app_config=None,
         actor="cli",
@@ -138,8 +155,15 @@ class DirectConnection:
         self.session = session if session is not None else SessionStore(enabled=persist)
         self.ownership = Ownership(Endpoint(identity).lock)
         self.device = factory(location=identity.location, serial=identity.serial, timeout=timeout)
-        self.controller = Controller(self.device, self.store, self.library, self.pipeline, self.session)
-        self.hub = Hub(self.store, self.library, self._execute, pipeline=self.pipeline, session=self.session)
+        self.controller = Controller(
+            self.device, self.store, self.library, self.pipeline, self.session,
+            librecal_factory=librecal_factory,
+        )
+        self.hub = Hub(
+            self.store, self.library, self._execute,
+            pipeline=self.pipeline, session=self.session,
+            librecal_factory=librecal_factory, librecal_list_fn=librecal_list_fn,
+        )
         self.actor = actor
 
     def _execute(self, operation: str, params: dict, timeout: float) -> Future:
@@ -189,7 +213,7 @@ class RemoteConnection:
 
 def _connect(args, app_config: AppConfig, *, require_service: bool = False):
     """Context manager yielding either RemoteConnection (to running daemon) or DirectConnection."""
-    ident, factory = _resolve_identity(args)
+    ident, factory, cal_factory, cal_list_fn = _resolve_runtime(args)
     ep = Endpoint(ident)
     client = Client(ep, timeout=SLOW_TIMEOUT, actor=args.actor, lock=args.lock, writes=WRITES)
 
@@ -204,8 +228,15 @@ def _connect(args, app_config: AppConfig, *, require_service: bool = False):
             except ServiceAbsent:
                 if require_service:
                     raise
-                self._direct = DirectConnection(ident, factory=factory, timeout=args.timeout,
-                                                app_config=app_config, actor=args.actor)
+                self._direct = DirectConnection(
+                    ident,
+                    factory=factory,
+                    librecal_factory=cal_factory,
+                    librecal_list_fn=cal_list_fn,
+                    timeout=args.timeout,
+                    app_config=app_config,
+                    actor=args.actor,
+                )
                 return self._direct.__enter__()
 
         def __exit__(self, *exc):
@@ -217,14 +248,22 @@ def _connect(args, app_config: AppConfig, *, require_service: bool = False):
 
 
 def _start_owner(ident: Identity, factory, args, app_config: AppConfig, *,
+                 librecal_factory=LibreCAL, librecal_list_fn=list_librecal_devices,
                  listen: str | None = None, web_port: int | None = None, enable_web: bool | None = None,
                  require_token: bool | None = None):
     ep = Endpoint(ident)
-    worker = DeviceWorker(ident, app_config=app_config, timeout=args.timeout, factory=factory)
+    worker = DeviceWorker(
+        ident, app_config=app_config, timeout=args.timeout,
+        factory=factory, librecal_factory=librecal_factory,
+    )
     extra: dict = {}
     web_server: WebServer | None = None
     use_web = app_config.web if enable_web is None else enable_web
-    hub = Hub(worker.store, worker.library, worker.submit, pipeline=worker.pipeline, session=worker.session, extra=extra)
+    hub = Hub(
+        worker.store, worker.library, worker.submit,
+        pipeline=worker.pipeline, session=worker.session, extra=extra,
+        librecal_factory=librecal_factory, librecal_list_fn=librecal_list_fn,
+    )
     if use_web:
         explicit_port = (web_port is not None) or app_config.web_port_explicit
         req_tok = app_config.web_require_token if require_token is None else require_token
@@ -357,15 +396,20 @@ def build_parser() -> argparse.ArgumentParser:
     tdr_p.add_argument("--format", choices=("summary", "csv", "json"), default="summary")
 
     # Calibration subcommands (format-3 compatible)
-    cal = sub.add_parser("cal", help="LibreVNA format-3 calibration (measure, compute, load, save)")
+    cal = sub.add_parser("cal", help="LibreVNA format-3 calibration (manual & LibreCAL auto-cal)")
     cal_sub = cal.add_subparsers(dest="cal_command", required=True)
-    jf(cal_sub.add_parser("status", help="active calibration info and interpolation status"))
+    jf(cal_sub.add_parser("status", help="active calibration info, setup name, params, and interpolation status"))
     jf(cal_sub.add_parser("list", help="list .cal files in library and ./calibrations"))
+    cset_p = jf(cal_sub.add_parser("setup", help="get or rename the active calibration's setup name (updates .cal metadata)"))
+    cset_p.add_argument("name", nargs="?", help="setup label saved in active .cal metadata (spaces -> _ in filenames)")
+    cset_p.add_argument("--clear", action="store_true", help="clear active calibration setup name")
+    cset_p.add_argument("--no-save", action="store_true", help="only update in memory without writing back to .cal file")
     cl_p = jf(cal_sub.add_parser("load", help="load a LibreVNA format-3 .cal file"))
     cl_p.add_argument("target", help="path to .cal file or library name")
     cl_p.add_argument("--adopt-sweep", action="store_true", help="set sweep span/points to match calibration grid")
     cs_p = jf(cal_sub.add_parser("save", help="save current calibration as LibreVNA format-3 .cal"))
-    cs_p.add_argument("target", help="name or file path (.cal)")
+    cs_p.add_argument("target", nargs="?", help="name or file path (.cal); auto-generated from setup + grid if omitted")
+    cs_p.add_argument("--setup", help="setup name to save inside .cal metadata & filename")
     cs_p.add_argument("--replace", action="store_true")
     cm_p = jf(cal_sub.add_parser("measure", help="measure raw standard averaged over N sweeps"))
     cm_p.add_argument("type", choices=CAL_MEAS_TYPES)
@@ -378,12 +422,50 @@ def build_parser() -> argparse.ArgumentParser:
     cc_p = jf(cal_sub.add_parser("compute", help="compute error terms from measured standards"))
     cc_p.add_argument("type", choices=CAL_TYPES)
     cc_p.add_argument("--ports", type=parse_ports_arg, default=[1, 2])
+    cc_p.add_argument("--setup", help="setup name stored with calibration params")
+
+    def _add_auto_cal_args(ap: argparse.ArgumentParser) -> None:
+        ap.add_argument("--setup", help="setup name saved with calibration params & filename (e.g. 'SMA coax 30cm')")
+        ap.add_argument("--start", help="calibration start frequency (defaults to current sweep start)")
+        ap.add_argument("--stop", help="calibration stop frequency (defaults to current sweep stop)")
+        ap.add_argument("--points", type=int, help="calibration sweep points (2..50000; <=4501 hardware single sweep)")
+        ap.add_argument("--ifbw", help="calibration IFBW, e.g. 1k, 5k")
+        ap.add_argument("--power", dest="power_dbm", help="calibration power in dBm (-40..0)")
+        ap.add_argument("--port1", type=parse_cal_port_arg, default=1, help="LibreCAL port on VNA Port 1: 1..4, auto, or unused (default 1)")
+        ap.add_argument("--port2", type=parse_cal_port_arg, default=2, help="LibreCAL port on VNA Port 2: 1..4, auto, or unused (default 2)")
+        ap.add_argument("--coeff-set", default="FACTORY", help="LibreCAL coefficient set (default FACTORY)")
+        ap.add_argument("--sweeps", type=int, default=3, help="sweeps averaged per standard (1..32, default 3)")
+        ap.add_argument("--librecal-serial", dest="librecal_serial", help="specific LibreCAL serial number")
+        ap.add_argument("--allow-unstable-temp", action="store_true", help="allow calibrating before LibreCAL heater stabilizes")
+        ap.add_argument("--isolation", action="store_true", help="also capture 2-port isolation while ports are on LOAD")
+        ap.add_argument("--no-save", action="store_true", help="activate calibration without saving a named .cal to library")
+        ap.add_argument("--save-name", help="explicit .cal name or path (defaults to setup + type + grid)")
+        ap.add_argument("--no-replace", action="store_true", help="fail if target .cal file already exists")
+
+    _add_auto_cal_args(jf(cal_sub.add_parser("auto", aliases=["librecal"], help="run automatic SOLT/OSL calibration using LibreCAL")))
     jf(cal_sub.add_parser("on", help="enable active calibration"))
     jf(cal_sub.add_parser("off", help="bypass active calibration (show raw)"))
     jf(cal_sub.add_parser("clear", help="clear calibration and measured standards"))
     jf(cal_sub.add_parser("delete", help="delete calibration from library")).add_argument("name")
     jf(cal_sub.add_parser("calkit", help="load a .calkit file")).add_argument("target")
     jf(cal_sub.add_parser("error-terms", help="dump computed 12-term error coefficients"))
+
+    # LibreCAL eCal module subcommands
+    lc = sub.add_parser("librecal", help="LibreCAL electronic calibration module control & automatic calibration")
+    lc_sub = lc.add_subparsers(dest="librecal_command", required=True)
+    jf(lc_sub.add_parser("list", help="passively list connected LibreCAL USB devices"))
+    lcs_p = jf(lc_sub.add_parser("status", help="query live LibreCAL temperature, stability, firmware & ports"))
+    lcs_p.add_argument("--librecal-serial", dest="librecal_serial")
+    lcd_p = jf(lc_sub.add_parser("detect", help="auto-detect VNA Port 1/2 to LibreCAL port wiring"))
+    lcd_p.add_argument("--librecal-serial", dest="librecal_serial")
+    lcp_p = jf(lc_sub.add_parser("port", help="manually switch a LibreCAL port standard (OPEN/SHORT/LOAD/NONE/THROUGH)"))
+    lcp_p.add_argument("port", type=int, choices=(1, 2, 3, 4))
+    lcp_p.add_argument("standard", choices=tuple(LIBRECAL_STANDARDS) + ("THRU",))
+    lcp_p.add_argument("--dest", type=int, choices=(1, 2, 3, 4), help="destination port for THROUGH")
+    lcp_p.add_argument("--librecal-serial", dest="librecal_serial")
+    lcr_p = jf(lc_sub.add_parser("reset", help="reset all LibreCAL ports to NONE"))
+    lcr_p.add_argument("--librecal-serial", dest="librecal_serial")
+    _add_auto_cal_args(jf(lc_sub.add_parser("calibrate", help="run automatic SOLT/OSL calibration using LibreCAL")))
 
     # De-embedding subcommands
     de = sub.add_parser("deembed", help="port extension and impedance renormalization")
@@ -526,22 +608,23 @@ def _format_sweep_output(sweep: dict, fmt: str) -> None:
 
 def _cmd_daemon(args, app_config: AppConfig) -> int:
     if args.daemon_command == "status":
-        ident, _ = _resolve_identity(args)
+        ident, _, _, _ = _resolve_runtime(args)
         client = Client(Endpoint(ident), timeout=args.timeout, actor=args.actor)
         show(client.request("describe"), args.json)
         return 0
     if args.daemon_command == "stop":
-        ident, _ = _resolve_identity(args)
+        ident, _, _, _ = _resolve_runtime(args)
         client = Client(Endpoint(ident), timeout=args.timeout, actor=args.actor, lock=args.lock)
         show(client.request("stop"), args.json)
         return 0
 
     # daemon run
-    ident, factory = _resolve_identity(args)
+    ident, factory, cal_factory, cal_list_fn = _resolve_runtime(args)
     enable_web = False if args.no_web else app_config.web
     req_tok = True if args.web_token else app_config.web_require_token
     ep, worker, service, web_server = _start_owner(
         ident, factory, args, app_config,
+        librecal_factory=cal_factory, librecal_list_fn=cal_list_fn,
         listen=args.listen, web_port=args.web_port, enable_web=enable_web, require_token=req_tok,
     )
     stop_event = signal.SIGTERM
@@ -572,7 +655,7 @@ def _cmd_daemon(args, app_config: AppConfig) -> int:
 def _cmd_tui(args, app_config: AppConfig) -> int:
     from .tui import LibreVNAApp
 
-    ident, factory = _resolve_identity(args)
+    ident, factory, cal_factory, cal_list_fn = _resolve_runtime(args)
     ep = Endpoint(ident)
     client = Client(ep, timeout=SLOW_TIMEOUT, actor=args.actor, lock=args.lock, writes=WRITES)
 
@@ -589,6 +672,7 @@ def _cmd_tui(args, app_config: AppConfig) -> int:
         req_tok = True if args.web_token else app_config.web_require_token
         ep, worker, service, web_server = _start_owner(
             ident, factory, args, app_config,
+            librecal_factory=cal_factory, librecal_list_fn=cal_list_fn,
             listen=args.listen, web_port=args.web_port, enable_web=enable_web, require_token=req_tok,
         )
         owns = True
@@ -624,10 +708,12 @@ def _dispatch(args) -> int:
 
     if cmd in ("devices", "ports"):
         devs = list_devices()
+        cals = list_librecal_devices()
         if args.json:
-            print(json.dumps(devs, indent=2))
-        elif not devs:
-            print("No LibreVNA devices found on USB.")
+            combined = [{**d, "role": "vna"} for d in devs] + [{**c, "role": "librecal"} for c in cals]
+            print(json.dumps(combined, indent=2))
+        elif not devs and not cals:
+            print("No LibreVNA or LibreCAL devices found on USB.")
         else:
             for d in devs:
                 flags = []
@@ -641,6 +727,26 @@ def _dispatch(args) -> int:
                     f"USB {d['location']:10s} {d['vid_pid']}  SN={d['serial'] or '-':14s}  "
                     f"product={d['product'] or '-':8s}  {' '.join(flags)}"
                 )
+            for c in cals:
+                flags = ["LibreCAL"]
+                if c.get("tty"):
+                    flags.append(c["tty"])
+                if not c["accessible"]:
+                    flags.append("NO-ACCESS")
+                if c.get("vendor_driver") == "usbfs":
+                    flags.append("BUSY(usbfs)")
+                print(
+                    f"USB {c['location']:10s} {c['vid_pid']}  SN={c['serial'] or '-':14s}  "
+                    f"product={c['product'] or '-':8s}  {' '.join(flags)}"
+                )
+        return 0
+
+    if cmd == "librecal" and args.librecal_command == "list" and not args.demo:
+        show({"devices": list_librecal_devices()}, args.json)
+        return 0
+
+    if cmd == "librecal" and args.librecal_command == "status" and not args.demo:
+        show(probe_librecal_status(serial=args.librecal_serial), args.json)
         return 0
 
     if cmd == "permissions":
@@ -717,7 +823,7 @@ def _dispatch(args) -> int:
         return _cmd_tui(args, app_config)
 
     if cmd == "web":
-        ident, _ = _resolve_identity(args)
+        ident, _, _, _ = _resolve_runtime(args)
         client = Client(Endpoint(ident), timeout=args.timeout, actor=args.actor)
         desc = client.request("describe")
         web_pub = (desc.get("service") or {}).get("web")
@@ -730,7 +836,7 @@ def _dispatch(args) -> int:
         return 0
 
     if cmd == "stream":
-        ident, _ = _resolve_identity(args)
+        ident, _, _, _ = _resolve_runtime(args)
         client = Client(Endpoint(ident), timeout=SLOW_TIMEOUT, actor=args.actor)
         count = 0
         t0 = time.monotonic()
@@ -864,10 +970,23 @@ def _dispatch(args) -> int:
                 show(conn.request("cal_info"), args.json)
             elif cc == "list":
                 show(conn.request("cal_list"), args.json)
+            elif cc == "setup":
+                if args.clear:
+                    show(conn.request("cal_setup", {"setup": "", "save_file": not bool(args.no_save)}), args.json)
+                elif args.name is not None:
+                    show(conn.request("cal_setup", {"setup": args.name, "save_file": not bool(args.no_save)}), args.json)
+                else:
+                    info = conn.request("cal_info")
+                    show({"setup": info.get("setup", ""), "params": info.get("params")}, args.json)
             elif cc == "load":
                 show(conn.request("cal_load", {"path": args.target, "adopt_sweep": bool(args.adopt_sweep)}), args.json)
             elif cc == "save":
-                show(conn.request("cal_save", {"path": args.target, "replace": bool(args.replace)}), args.json)
+                params = {"replace": bool(args.replace)}
+                if args.target:
+                    params["path"] = args.target
+                if args.setup is not None:
+                    params["setup"] = args.setup
+                show(conn.request("cal_save", params), args.json)
             elif cc == "measure":
                 params = {"type": args.type, "sweeps": args.sweeps, "append": bool(args.append)}
                 if args.type in ("Open", "Short", "Load", "SlidingLoad", "Reflect"):
@@ -878,7 +997,32 @@ def _dispatch(args) -> int:
                     params["reverse_standard"] = bool(args.reverse_standard)
                 show(conn.request("cal_measure", params), args.json)
             elif cc == "compute":
-                show(conn.request("cal_compute", {"type": args.type, "ports": args.ports}), args.json)
+                params = {"type": args.type, "ports": args.ports}
+                if args.setup is not None:
+                    params["setup"] = args.setup
+                show(conn.request("cal_compute", params), args.json)
+            elif cc in ("auto", "librecal"):
+                params = {
+                    "port1": args.port1,
+                    "port2": args.port2,
+                    "coeff_set": args.coeff_set,
+                    "sweeps": args.sweeps,
+                    "allow_unstable_temp": bool(args.allow_unstable_temp),
+                    "include_isolation": bool(args.isolation),
+                    "save": not bool(args.no_save),
+                    "replace": not bool(args.no_replace),
+                }
+                for opt_k in ("start", "stop", "points", "ifbw", "power_dbm"):
+                    val = getattr(args, opt_k, None)
+                    if val is not None:
+                        params[opt_k] = val
+                if args.setup is not None:
+                    params["setup"] = args.setup
+                if args.librecal_serial:
+                    params["serial"] = args.librecal_serial
+                if args.save_name:
+                    params["save_name"] = args.save_name
+                show(conn.request("cal_librecal", params), args.json)
             elif cc == "on":
                 show(conn.request("cal_enable", {"enabled": True}), args.json)
             elif cc == "off":
@@ -891,6 +1035,50 @@ def _dispatch(args) -> int:
                 show(conn.request("cal_calkit_load", {"path": args.target}), args.json)
             elif cc == "error-terms":
                 show(conn.request("cal_error_terms"), args.json)
+        elif cmd == "librecal":
+            lc = args.librecal_command
+            if lc == "list":
+                show(conn.request("librecal_list"), args.json)
+            elif lc == "status":
+                params = {"serial": args.librecal_serial} if args.librecal_serial else {}
+                show(conn.request("librecal_status", params), args.json)
+            elif lc == "detect":
+                params = {"serial": args.librecal_serial} if args.librecal_serial else {}
+                show(conn.request("librecal_detect_ports", params), args.json)
+            elif lc == "port":
+                params = {"port": args.port, "standard": args.standard}
+                if args.dest is not None:
+                    params["dest"] = args.dest
+                if args.librecal_serial:
+                    params["serial"] = args.librecal_serial
+                show(conn.request("librecal_port", params), args.json)
+            elif lc == "reset":
+                params = {"reset": True}
+                if args.librecal_serial:
+                    params["serial"] = args.librecal_serial
+                show(conn.request("librecal_port", params), args.json)
+            elif lc == "calibrate":
+                params = {
+                    "port1": args.port1,
+                    "port2": args.port2,
+                    "coeff_set": args.coeff_set,
+                    "sweeps": args.sweeps,
+                    "allow_unstable_temp": bool(args.allow_unstable_temp),
+                    "include_isolation": bool(args.isolation),
+                    "save": not bool(args.no_save),
+                    "replace": not bool(args.no_replace),
+                }
+                for opt_k in ("start", "stop", "points", "ifbw", "power_dbm"):
+                    val = getattr(args, opt_k, None)
+                    if val is not None:
+                        params[opt_k] = val
+                if args.setup is not None:
+                    params["setup"] = args.setup
+                if args.librecal_serial:
+                    params["serial"] = args.librecal_serial
+                if args.save_name:
+                    params["save_name"] = args.save_name
+                show(conn.request("cal_librecal", params), args.json)
         elif cmd == "deembed":
             dc = args.deembed_command
             if dc == "status":
