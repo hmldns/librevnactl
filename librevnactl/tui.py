@@ -288,6 +288,7 @@ class CalibrationScreen(ModalScreen):
         Binding("u", "sync_lc_grid", show=False, priority=True),
         Binding("m", "measure_selected", show=False, priority=True),
         Binding("s", "compute('SOLT')", show=False, priority=True),
+        Binding("U", "compute('SOLR')", show=False, priority=True),
         Binding("o", "compute('OSL1')", show=False, priority=True),
         Binding("O", "compute('OSL2')", show=False, priority=True),
         Binding("n", "compute('THRU')", show=False, priority=True),
@@ -326,7 +327,7 @@ class CalibrationScreen(ModalScreen):
         ("Open · Port 2", "Open", {"port": 2}),
         ("Short · Port 2", "Short", {"port": 2}),
         ("Load · Port 2", "Load", {"port": 2}),
-        ("Through · Port 1 ↔ Port 2", "Through", {"port1": 1, "port2": 2}),
+        ("Through · Port 1 ↔ Port 2 (SOLT/SOLR)", "Through", {"port1": 1, "port2": 2}),
         ("Isolation (optional · loads on P1 & P2)", "Isolation", {}),
         ("Reflect · Port 1 (TRL)", "Reflect", {"port": 1}),
         ("Reflect · Port 2 (TRL)", "Reflect", {"port": 2}),
@@ -410,9 +411,10 @@ class CalibrationScreen(ModalScreen):
                 yield OptionList(id="cal-steps", classes="cal-list")
                 with Horizontal(classes="btn-row"):
                     yield Button(Text("[m] Measure"), id="btn-measure", variant="warning", compact=True)
-                    yield Button(Text("[s] SOLT 1+2"), id="btn-solt12", variant="primary", compact=True)
-                    yield Button(Text("[o] OSL P1"), id="btn-osl1", compact=True)
-                    yield Button(Text("[O] OSL P2"), id="btn-osl2", compact=True)
+                    yield Button(Text("[s] SOLT"), id="btn-solt12", variant="primary", compact=True)
+                    yield Button(Text("[U] SOLR"), id="btn-solr", variant="primary", compact=True)
+                    yield Button(Text("[o] OSL1"), id="btn-osl1", compact=True)
+                    yield Button(Text("[O] OSL2"), id="btn-osl2", compact=True)
                     yield Button(Text("[n] Thru"), id="btn-thru", compact=True)
                     yield Button(Text("[T] TRL"), id="btn-trl", compact=True)
                 if self.demo:
@@ -504,6 +506,7 @@ class CalibrationScreen(ModalScreen):
         elif self.active_tab == "calibrate":
             kv("Enter/m", "measure")
             kv("s", "SOLT")
+            kv("U", "SOLR")
             kv("o/O", "OSL1/2")
             kv("n", "Thru")
             kv("T", "TRL")
@@ -712,6 +715,15 @@ class CalibrationScreen(ModalScreen):
             pm = lc_meta.get("port_map") or {}
             pm_s = ",".join(f"{k.upper()}→{v}" for k, v in sorted(pm.items()))
             param_bits.append(f"LibreCAL({lc_meta.get('coeff_set', 'FACTORY')} {pm_s} {lc_meta.get('temperature_c', '?')}°C)")
+        solr_meta = cparams.get("solr")
+        if isinstance(solr_meta, dict):
+            thrus = solr_meta.get("throughs") or []
+            if thrus:
+                t0 = thrus[0]
+                param_bits.append(
+                    f"SOLR(thru ~{float(t0.get('estimated_delay_ps', 0.0)):.1f}ps, "
+                    f"S21 {float(t0.get('s21_min_db', 0.0)):.1f}..{float(t0.get('s21_max_db', 0.0)):.1f}dB)"
+                )
         details = (
             f"Current setup: {setup_name or '(none — press [e] to rename & update .cal metadata)'}\n"
             f"Active file:   {cal.get('source') or '(unsaved / none)'}\n"
@@ -735,15 +747,6 @@ class CalibrationScreen(ModalScreen):
             ol_kit.highlighted = max(0, min(len(self.calkit_files) - 1, prev_kit))
         self._refresh_keybar()
         self._sync_busy_ui()
-
-    def _sync_busy_ui(self) -> None:
-        ac = self._cal_data().get("auto_cal")
-        locked = bool(self.busy or (isinstance(ac, dict) and ac.get("running")))
-        self.query_one("#cal-lc-opts", OptionList).disabled = locked
-        for bid in ("#btn-lc-run", "#btn-lc-detect", "#btn-lc-setup", "#btn-lc-grid", "#btn-lc-refresh", "#btn-toggle", "#btn-clear"):
-            self.query_one(bid, Button).disabled = locked
-        for tid, _ in self.TABS:
-            self.query_one(f"#tab-{tid}", Button).disabled = locked
 
     def _msg(self, text: str, *, err: bool = False) -> None:
         w = self.query_one("#cal-msg", Static)
@@ -1176,17 +1179,26 @@ class CalibrationScreen(ModalScreen):
                     break
 
     async def action_compute(self, kind: str) -> None:
-        if self.app.screen is not self or self.active_tab != "calibrate":
+        if self.app.screen is not self or self.active_tab != "calibrate" or self.busy:
             return
         mapping = {
             "SOLT": ("SOLT", [1, 2], "Computed & enabled 2-port SOLT calibration."),
+            "SOLR": ("SOLR", [1, 2], "Computed & enabled 2-port SOLR (Unknown Through) calibration."),
             "OSL1": ("OSL", [1], "Computed & enabled Port 1 OSL calibration."),
             "OSL2": ("OSL", [2], "Computed & enabled Port 2 OSL calibration."),
             "THRU": ("ThroughNormalization", [1, 2], "Computed & enabled Through Normalization."),
             "TRL": ("TRL", [1, 2], "Computed & enabled 2-port TRL calibration."),
         }
         cal_type, ports, ok_msg = mapping[kind]
-        await self._run_op("cal_compute", {"type": cal_type, "ports": ports}, ok_msg)
+        ok = await self._run_op("cal_compute", {"type": cal_type, "ports": ports}, ok_msg)
+        if ok and kind == "SOLR":
+            thrus = ((self._cal_data().get("info") or {}).get("solr") or {}).get("throughs") or []
+            if thrus:
+                t0 = thrus[0]
+                self._msg(
+                    f"SOLR active — unknown thru est. {float(t0.get('estimated_delay_ps', 0.0)):.1f} ps, "
+                    f"S21 {float(t0.get('s21_min_db', 0.0)):.2f}..{float(t0.get('s21_max_db', 0.0)):.2f} dB."
+                )
 
     async def action_toggle_cal(self) -> None:
         if self.app.screen is not self or self.busy:
@@ -1284,6 +1296,8 @@ class CalibrationScreen(ModalScreen):
             await self.action_measure_selected()
         elif bid == "btn-solt12":
             await self.action_compute("SOLT")
+        elif bid == "btn-solr":
+            await self.action_compute("SOLR")
         elif bid == "btn-osl1":
             await self.action_compute("OSL1")
         elif bid == "btn-osl2":

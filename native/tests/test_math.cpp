@@ -273,6 +273,159 @@ void testTRLRoundTrip() {
     std::cout << "[PASS] testTRLRoundTrip\n";
 }
 
+void testSOLRUnknownThroughRoundTrip() {
+    // Non-ideal Open/Short/Load standards + completely UNKNOWN reciprocal, lossy, mismatched,
+    // asymmetric (~380 ps, ~-3.5 dB, S11 != S22) Through standard on a narrow high-frequency band (5.6..6.0 GHz).
+    Calkit kit;
+    kit.manufacturer = "TestKit";
+    kit.addStandard(std::make_unique<OpenStandard>("Open", 50.0, 22.0, 0.4, 35.0, 0.0, 0.0, 0.0, 3001));
+    kit.addStandard(std::make_unique<ShortStandard>("Short", 50.0, 18.0, 0.3, 12.0, 0.0, 0.0, 0.0, 3002));
+    kit.addStandard(std::make_unique<LoadStandard>("Load", 50.0, 6.0, 0.1, 49.5, 40e-15, 0.0, true, 3003));
+    // Notice: calkit's ThroughStandard is intentionally WRONG (0 ps ideal) so SOLR cannot cheat!
+    kit.addStandard(std::make_unique<ThroughStandard>("IdealThru", 50.0, 0.0, 0.0, 3004));
+
+    const auto *sOpen = kit.findById(3001);
+    const auto *sShort = kit.findById(3002);
+    const auto *sLoad = kit.findById(3003);
+
+    const size_t N = 41;
+    std::vector<double> freqs(N);
+    for (size_t i = 0; i < N; i++) {
+        freqs[i] = 5.6e9 + 0.4e9 * static_cast<double>(i) / static_cast<double>(N - 1);
+    }
+
+    // 8-term cascade error boxes A (port 1) and B (port 2) with substantial cable delay & asymmetry
+    auto boxA = [](double f) {
+        double x = (f - 5.6e9) / 0.4e9;
+        return Tparam(Sparam(
+            std::polar(0.09, -0.8 - 1.2 * x),
+            std::polar(0.55, -2.0 * M_PI * f * 1.4e-9),
+            std::polar(0.52, -2.0 * M_PI * f * 1.45e-9 + 0.3),
+            std::polar(0.18, -0.9 - 2.1 * x)));
+    };
+    auto boxB = [](double f) {
+        double x = (f - 5.6e9) / 0.4e9;
+        return Tparam(Sparam(
+            std::polar(0.22, -0.7 - 1.9 * x),
+            std::polar(0.49, -2.0 * M_PI * f * 1.8e-9 - 0.4),
+            std::polar(0.53, -2.0 * M_PI * f * 1.75e-9),
+            std::polar(0.07, 0.6 - 1.1 * x)));
+    };
+    auto cascade = [&](double f, const Sparam &dut) {
+        return Sparam(boxA(f) * Tparam(dut) * boxB(f));
+    };
+
+    // Unknown reciprocal through: ~380 ps delay, -3.5 dB loss, asymmetric mismatches S11 != S22
+    auto unknownThru = [](double f) {
+        double x = (f - 5.6e9) / 0.4e9;
+        Complex s21 = std::polar(0.66 - 0.02 * x, -2.0 * M_PI * f * 380e-12 + 0.05 * x);
+        Complex s11 = std::polar(0.14, 1.1 - 1.5 * x);
+        Complex s22 = std::polar(0.09, -1.7 - 1.2 * x);
+        return Sparam(s11, s21, s21, s22);
+    };
+
+    Calibration cal;
+    cal.setCalkit(std::move(kit));
+    CalMeasurement mO1, mS1, mL1, mO2, mS2, mL2, mT;
+    mO1.type = MeasType::Open; mO1.port = 1; mO1.standard_id = 3001; mO1.timestamp = 1;
+    mS1.type = MeasType::Short; mS1.port = 1; mS1.standard_id = 3002; mS1.timestamp = 1;
+    mL1.type = MeasType::Load; mL1.port = 1; mL1.standard_id = 3003; mL1.timestamp = 1;
+    mO2.type = MeasType::Open; mO2.port = 2; mO2.standard_id = 3001; mO2.timestamp = 1;
+    mS2.type = MeasType::Short; mS2.port = 2; mS2.standard_id = 3002; mS2.timestamp = 1;
+    mL2.type = MeasType::Load; mL2.port = 2; mL2.standard_id = 3003; mL2.timestamp = 1;
+    mT.type = MeasType::Through; mT.port1 = 1; mT.port2 = 2; mT.standard_id = 3004; mT.timestamp = 1;
+
+    for (double f : freqs) {
+        auto sA = Sparam(boxA(f));
+        auto sB = Sparam(boxB(f));
+        auto measP1 = [&](Complex g) {
+            return sA.get(1, 1) + sA.get(1, 2) * sA.get(2, 1) * g / (1.0 - sA.get(2, 2) * g);
+        };
+        auto measP2 = [&](Complex g) {
+            return sB.get(2, 2) + sB.get(1, 2) * sB.get(2, 1) * g / (1.0 - sB.get(1, 1) * g);
+        };
+        mO1.oneport_points.push_back({f, measP1(sOpen->toS11(f))});
+        mS1.oneport_points.push_back({f, measP1(sShort->toS11(f))});
+        mL1.oneport_points.push_back({f, measP1(sLoad->toS11(f))});
+        mO2.oneport_points.push_back({f, measP2(sOpen->toS11(f))});
+        mS2.oneport_points.push_back({f, measP2(sShort->toS11(f))});
+        mL2.oneport_points.push_back({f, measP2(sLoad->toS11(f))});
+        mT.twoport_points.emplace_back(f, cascade(f, unknownThru(f)));
+    }
+
+    cal.setMeasurement(mO1);
+    cal.setMeasurement(mS1);
+    cal.setMeasurement(mL1);
+    cal.setMeasurement(mO2);
+    cal.setMeasurement(mS2);
+    cal.setMeasurement(mL2);
+    cal.setMeasurement(mT);
+
+    // Compute SOLR with auto delay estimation (no user delay hint!)
+    cal.compute(CalType::SOLR, {1, 2});
+    require(cal.isActive() && cal.type() == CalType::SOLR, "SOLR must be active");
+    auto info = cal.infoJSON();
+    require(info.contains("solr") && info["solr"]["throughs"].size() == 1, "SOLR info metadata");
+    double est_ps = info["solr"]["throughs"][0]["estimated_delay_ps"].get<double>();
+    requireNearDouble(est_ps, 380.0, 25.0, "SOLR auto-estimated delay");
+
+    // Verify SOLR recovers arbitrary non-reciprocal DUT to machine precision
+    std::vector<Complex> s11(N), s21(N), s12(N), s22(N);
+    std::vector<Sparam> expected;
+    for (size_t i = 0; i < N; i++) {
+        double f = freqs[i];
+        double x = (f - 5.6e9) / 0.4e9;
+        Sparam dut(
+            Complex(0.24 - 0.05 * x, -0.18 + 0.04 * x),
+            Complex(0.41, 0.22 - 0.08 * x),
+            Complex(0.68, -0.19 + 0.06 * x),
+            Complex(-0.14, 0.27 - 0.03 * x));
+        expected.push_back(dut);
+        auto m = cascade(f, dut);
+        s11[i] = m.get(1, 1);
+        s21[i] = m.get(2, 1);
+        s12[i] = m.get(1, 2);
+        s22[i] = m.get(2, 2);
+    }
+    auto s11_rt = s11, s21_rt = s21, s12_rt = s12, s22_rt = s22;
+    cal.correctSweep2Port(freqs.data(), s11.data(), s21.data(), s12.data(), s22.data(), N);
+    for (size_t i = 0; i < N; i++) {
+        requireNear(s11[i], expected[i].get(1, 1), 1e-10, "SOLR S11");
+        requireNear(s21[i], expected[i].get(2, 1), 1e-10, "SOLR S21");
+        requireNear(s12[i], expected[i].get(1, 2), 1e-10, "SOLR S12");
+        requireNear(s22[i], expected[i].get(2, 2), 1e-10, "SOLR S22");
+    }
+
+    // Verify format-3 JSON export produces standard LibreVNA-GUI SOLT with embedded Touchstone Through
+    // and reloads with mathematically identical correction!
+    auto exported = cal.toJSON();
+    require(exported["format"] == 3 && exported["type"] == "SOLT", "SOLR exports as format-3 SOLT for LibreVNA-GUI");
+    Calibration reloaded;
+    reloaded.fromJSON(exported);
+    require(reloaded.isActive() && reloaded.type() == CalType::SOLT, "Reloaded SOLR->SOLT active");
+    reloaded.correctSweep2Port(freqs.data(), s11_rt.data(), s21_rt.data(), s12_rt.data(), s22_rt.data(), N);
+    for (size_t i = 0; i < N; i++) {
+        requireNear(s11_rt[i], expected[i].get(1, 1), 1e-10, "SOLR->SOLT reload S11");
+        requireNear(s21_rt[i], expected[i].get(2, 1), 1e-10, "SOLR->SOLT reload S21");
+        requireNear(s12_rt[i], expected[i].get(1, 2), 1e-10, "SOLR->SOLT reload S12");
+        requireNear(s22_rt[i], expected[i].get(2, 2), 1e-10, "SOLR->SOLT reload S22");
+    }
+
+    // Verify flip_phase option cleanly inverts S21/S12 by 180 deg
+    cal.setSolrOptions(0.0, true);
+    cal.compute(CalType::SOLR, {1, 2});
+    auto s11_f = s11, s21_f = s21, s12_f = s12, s22_f = s22;
+    for (size_t i = 0; i < N; i++) {
+        auto m = cascade(freqs[i], expected[i]);
+        s11_f[i] = m.get(1, 1); s21_f[i] = m.get(2, 1); s12_f[i] = m.get(1, 2); s22_f[i] = m.get(2, 2);
+    }
+    cal.correctSweep2Port(freqs.data(), s11_f.data(), s21_f.data(), s12_f.data(), s22_f.data(), N);
+    requireNear(s21_f[0], -expected[0].get(2, 1), 1e-10, "SOLR flip_phase S21");
+    requireNear(s12_f[0], -expected[0].get(1, 2), 1e-10, "SOLR flip_phase S12");
+
+    std::cout << "[PASS] testSOLRUnknownThroughRoundTrip (est_delay=" << est_ps << " ps)\n";
+}
+
 void testSampleCalFileSelfConsistency() {
     std::ifstream ifs("tests/fixtures/sample_solt_5_60G-6_00G_501pt.cal");
     if (!ifs) {
@@ -438,6 +591,7 @@ void testCAPI() {
 int main() {
     testSOLT12TermNonIdealRoundTrip();
     testTRLRoundTrip();
+    testSOLRUnknownThroughRoundTrip();
     testSampleCalFileSelfConsistency();
     testDeembeddingAndTDR();
     testCAPI();

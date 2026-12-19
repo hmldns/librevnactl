@@ -22,6 +22,7 @@ enum class CalType {
     SOLTwithoutRxMatch,
     ThroughNormalization,
     TRL,
+    SOLR,
 };
 
 enum class MeasType {
@@ -157,6 +158,14 @@ public:
     double minFreq() const { return m_points.empty() ? 0.0 : m_points.front().frequency; }
     double maxFreq() const { return m_points.empty() ? 0.0 : m_points.back().frequency; }
 
+    // Optional Unknown Through (SOLR) solver options: approximate delay hint in ps (0 = auto) and 180° flip
+    void setSolrOptions(double delay_hint_ps, bool flip_phase = false) {
+        m_solrDelayHintPs = delay_hint_ps;
+        m_solrFlipPhase = flip_phase;
+    }
+    double solrDelayHintPs() const { return m_solrDelayHintPs; }
+    bool solrFlipPhase() const { return m_solrFlipPhase; }
+
     // Computes error terms for given calibration type & 1-indexed ports
     void compute(CalType type, const std::vector<unsigned int> &ports);
 
@@ -194,6 +203,17 @@ private:
         bool is_log = false;
     };
 
+    struct SolvedThrough {
+        unsigned int port1 = 1;
+        unsigned int port2 = 2;
+        uint64_t standard_id = 0;
+        double estimated_delay_ps = 0.0;
+        double used_delay_ps = 0.0;
+        double s21_min_db = 0.0;
+        double s21_max_db = 0.0;
+        Touchstone touchstone{2};
+    };
+
     GridInfo determineGrid(CalType type, const std::vector<unsigned int> &ports) const;
     ErrorTermsPoint createInitializedPoint(double f, size_t nports) const;
     ErrorTermsPoint computeOSL(double f) const;
@@ -201,6 +221,7 @@ private:
     ErrorTermsPoint computeSOLTwithoutRxMatch(double f) const;
     ErrorTermsPoint computeThroughNormalization(double f) const;
     ErrorTermsPoint computeTRL(double f) const;
+    void computeSOLRAll(const std::vector<double> &freqs);
     ErrorTermsPoint getPointAt(double frequency) const;
 
     Calkit m_calkit;
@@ -209,6 +230,9 @@ private:
     CalType m_type = CalType::None;
     std::vector<unsigned int> m_ports;
     bool m_isLog = false;
+    double m_solrDelayHintPs = 0.0;
+    bool m_solrFlipPhase = false;
+    std::vector<SolvedThrough> m_solrThroughs;
     std::vector<CalMeasurement> m_measurements;
     std::vector<ErrorTermsPoint> m_points;
 };

@@ -419,10 +419,12 @@ def build_parser() -> argparse.ArgumentParser:
     cm_p.add_argument("--sweeps", type=int, default=3)
     cm_p.add_argument("--append", action="store_true", help="append (for SlidingLoad or multi-Line TRL)")
     cm_p.add_argument("--reverse-standard", action="store_true")
-    cc_p = jf(cal_sub.add_parser("compute", help="compute error terms from measured standards"))
+    cc_p = jf(cal_sub.add_parser("compute", help="compute error terms from measured standards (SOLT, SOLR unknown through, OSL, TRL)"))
     cc_p.add_argument("type", choices=CAL_TYPES)
     cc_p.add_argument("--ports", type=parse_ports_arg, default=[1, 2])
     cc_p.add_argument("--setup", help="setup name stored with calibration params")
+    cc_p.add_argument("--thru-delay", dest="thru_delay", help="optional SOLR approximate through delay hint, e.g. 150ps or 1.4ns (default: auto)")
+    cc_p.add_argument("--flip-phase", action="store_true", help="invert SOLR ±180° square-root phase branch if needed")
 
     def _add_auto_cal_args(ap: argparse.ArgumentParser) -> None:
         ap.add_argument("--setup", help="setup name saved with calibration params & filename (e.g. 'SMA coax 30cm')")
@@ -1000,6 +1002,10 @@ def _dispatch(args) -> int:
                 params = {"type": args.type, "ports": args.ports}
                 if args.setup is not None:
                     params["setup"] = args.setup
+                if args.thru_delay is not None:
+                    params["thru_delay"] = args.thru_delay
+                if args.flip_phase:
+                    params["flip_phase"] = True
                 show(conn.request("cal_compute", params), args.json)
             elif cc in ("auto", "librecal"):
                 params = {

@@ -272,6 +272,20 @@ int lvna_cal_set_isolation_2port(lvna_cal_t *cal,
     }
 }
 
+int lvna_cal_set_solr_options(lvna_cal_t *cal, double delay_hint_ps, int flip_phase) {
+    if (!cal) {
+        setError("null pointer");
+        return -1;
+    }
+    try {
+        cal->impl.setSolrOptions(delay_hint_ps, flip_phase != 0);
+        return 0;
+    } catch (const std::exception &e) {
+        setError(e.what());
+        return -1;
+    }
+}
+
 int lvna_cal_compute(lvna_cal_t *cal,
                      const char *cal_type,
                      const unsigned int *ports,

@@ -28,6 +28,7 @@ std::string calTypeToString(CalType t) {
         case CalType::SOLTwithoutRxMatch: return "SOLTwithoutRxMatch";
         case CalType::ThroughNormalization: return "ThroughNormalization";
         case CalType::TRL: return "TRL";
+        case CalType::SOLR: return "SOLR";
     }
     return "None";
 }
@@ -39,6 +40,10 @@ CalType calTypeFromString(const std::string &s) {
     if (s == "SOLTwithoutRxMatch") return CalType::SOLTwithoutRxMatch;
     if (s == "ThroughNormalization") return CalType::ThroughNormalization;
     if (s == "TRL") return CalType::TRL;
+    auto low = toLower(s);
+    if (low == "solr" || low == "unknownthrough" || low == "unknown_through" || low == "unknown through") {
+        return CalType::SOLR;
+    }
     throw std::runtime_error("Unknown calibration type: " + s);
 }
 
@@ -298,6 +303,7 @@ void Calibration::clearComputed() {
     m_type = CalType::None;
     m_ports.clear();
     m_points.clear();
+    m_solrThroughs.clear();
     m_isLog = false;
 }
 
@@ -419,7 +425,7 @@ Calibration::GridInfo Calibration::determineGrid(CalType type, const std::vector
         required.push_back(m);
     };
 
-    if (type == CalType::OSL || type == CalType::SOLT || type == CalType::SOLTwithoutRxMatch) {
+    if (type == CalType::OSL || type == CalType::SOLT || type == CalType::SOLTwithoutRxMatch || type == CalType::SOLR) {
         for (auto p : ports) {
             requireOnePort(MeasType::Open, p);
             requireOnePort(MeasType::Short, p);
@@ -437,7 +443,7 @@ Calibration::GridInfo Calibration::determineGrid(CalType type, const std::vector
         }
     }
 
-    if (type == CalType::SOLT || type == CalType::SOLTwithoutRxMatch || type == CalType::ThroughNormalization) {
+    if (type == CalType::SOLT || type == CalType::SOLTwithoutRxMatch || type == CalType::ThroughNormalization || type == CalType::SOLR) {
         if (ports.size() < 2 && type != CalType::SOLT) {
             throw std::runtime_error(calTypeToString(type) + " requires at least 2 ports");
         }
@@ -446,7 +452,7 @@ Calibration::GridInfo Calibration::determineGrid(CalType type, const std::vector
                 requireThrough(ports[i], ports[j]);
             }
         }
-        if (type == CalType::SOLT || type == CalType::SOLTwithoutRxMatch) {
+        if (type == CalType::SOLT || type == CalType::SOLTwithoutRxMatch || type == CalType::SOLR) {
             if (const auto *iso = findMeasurement(MeasType::Isolation)) {
                 if (iso->numPoints() >= 2) {
                     required.push_back(iso);
@@ -490,9 +496,12 @@ Calibration::GridInfo Calibration::determineGrid(CalType type, const std::vector
         has_non_line = true;
         double m_min = m->minFreq();
         double m_max = m->maxFreq();
-        if (const auto *s = resolveStandard(*m)) {
-            m_min = std::max(m_min, s->minFrequency());
-            m_max = std::min(m_max, s->maxFrequency());
+        // For SOLR (Unknown Through), the Through standard is unknown so do not clip grid by any calkit Through range
+        if (!(type == CalType::SOLR && m->type == MeasType::Through)) {
+            if (const auto *s = resolveStandard(*m)) {
+                m_min = std::max(m_min, s->minFrequency());
+                m_max = std::min(m_max, s->maxFrequency());
+            }
         }
         if (m_min > f_start) f_start = m_min;
         if (m_max < f_stop) f_stop = m_max;
@@ -861,6 +870,198 @@ ErrorTermsPoint Calibration::computeTRL(double freq) const {
     return point;
 }
 
+void Calibration::computeSOLRAll(const std::vector<double> &freqs) {
+    // Ferrero & Pisani (1992) Unknown Through (SOLR) 8-term reciprocal calibration.
+    const size_t N = freqs.size();
+    const size_t nports = m_ports.size();
+    std::vector<ErrorTermsPoint> pts;
+    pts.reserve(N);
+    std::vector<SolvedThrough> solved_list;
+
+    const auto *iso = findMeasurement(MeasType::Isolation);
+    for (size_t k = 0; k < N; k++) {
+        auto pt = computeOSL(freqs[k]);
+        if (iso) {
+            for (size_t i = 0; i < nports; i++) {
+                for (size_t j = 0; j < nports; j++) {
+                    if (i != j) {
+                        pt.I[i][j] = iso->getMeasuredIsolation(freqs[k], m_ports[j], m_ports[i]);
+                    }
+                }
+            }
+        }
+        pts.push_back(std::move(pt));
+    }
+
+    for (size_t i = 0; i < nports; i++) {
+        for (size_t j = i + 1; j < nports; j++) {
+            unsigned int p1 = m_ports[i];
+            unsigned int p2 = m_ports[j];
+            const auto *tf = findMeasurement(MeasType::Through, p1, p2);
+            const auto *tr = findMeasurement(MeasType::Through, p2, p1);
+            if (!tf && !tr) {
+                throw std::runtime_error("Missing Through measurement between ports "
+                                         + std::to_string(p1) + " and " + std::to_string(p2));
+            }
+
+            std::vector<Eigen::Matrix2cd> M_list(N);
+            std::vector<Complex> T12_cand(N);
+            std::vector<Complex> s21_sq(N);
+
+            for (size_t k = 0; k < N; k++) {
+                double f = freqs[k];
+                Sparam Sm(2);
+                if (tf) {
+                    Sm = tf->getMeasuredTwoPort(f);
+                } else {
+                    Sm = tr->getMeasuredTwoPort(f);
+                    Sm.swapPorts(1, 2);
+                }
+                const auto &pt = pts[k];
+                Complex s11m = Sm.get(1, 1);
+                Complex s21m = Sm.get(2, 1) - pt.I[i][j];
+                Complex s12m = Sm.get(1, 2) - pt.I[j][i];
+                Complex s22m = Sm.get(2, 2);
+                if (std::abs(s21m) < 1e-12 || std::abs(s12m) < 1e-12) {
+                    throw std::runtime_error("Unknown Through measurement has near-zero transmission at "
+                                             + std::to_string(f) + " Hz");
+                }
+                Sparam Sm_corr(s11m, s12m, s21m, s22m);
+                Tparam TM(Sm_corr);
+
+                Complex D1 = pt.D[i], S1 = pt.S[i], R1 = pt.R[i];
+                Complex D2 = pt.D[j], S2 = pt.S[j], R2 = pt.R[j];
+                if (std::abs(R1) < 1e-15 || std::abs(R2) < 1e-15) {
+                    throw std::runtime_error("Degenerate 1-port OSL tracking term in SOLR");
+                }
+
+                Eigen::Matrix2cd TA_t, TB_t;
+                TA_t << (R1 - D1 * S1), D1,
+                        -S1,            Complex(1.0, 0.0);
+                TB_t << (R2 - D2 * S2), S2,
+                        -D2,            Complex(1.0, 0.0);
+
+                // T_M = (1 / T12) * TA_t * T_thru * TB_t  =>  T_thru = T12 * (TA_t^-1 * T_M * TB_t^-1)
+                Eigen::Matrix2cd M = TA_t.inverse() * TM.data * TB_t.inverse();
+                Complex T12_sq = R1 * R2 * (s21m / s12m);
+                Complex t12 = std::sqrt(T12_sq);
+                M_list[k] = M;
+                T12_cand[k] = t12;
+                // S21_thru^2 = 1 / (T12^2 * M(1,1)^2) is strictly sign-independent
+                s21_sq[k] = Complex(1.0, 0.0) / (T12_sq * M(1, 1) * M(1, 1));
+            }
+
+            // Estimate group delay from unwrapped phase slope of S21_thru(f)^2 = |S21|^2 * exp(-j 4 pi f tau)
+            double tau_est_s = 0.0;
+            if (N >= 2) {
+                std::vector<double> ph2(N);
+                ph2[0] = std::arg(s21_sq[0]);
+                for (size_t k = 1; k < N; k++) {
+                    double d = std::arg(s21_sq[k]) - std::arg(s21_sq[k - 1]);
+                    while (d > M_PI) d -= 2.0 * M_PI;
+                    while (d < -M_PI) d += 2.0 * M_PI;
+                    ph2[k] = ph2[k - 1] + d;
+                }
+                double mean_f = 0.0, mean_p = 0.0;
+                for (size_t k = 0; k < N; k++) {
+                    mean_f += freqs[k];
+                    mean_p += ph2[k];
+                }
+                mean_f /= static_cast<double>(N);
+                mean_p /= static_cast<double>(N);
+                double num = 0.0, den = 0.0;
+                for (size_t k = 0; k < N; k++) {
+                    double df = freqs[k] - mean_f;
+                    num += df * (ph2[k] - mean_p);
+                    den += df * df;
+                }
+                if (den > 0.0) {
+                    tau_est_s = std::max(0.0, -(num / den) / (4.0 * M_PI));
+                }
+            }
+            double tau_ref_s = (std::abs(m_solrDelayHintPs) > 0.0) ? (m_solrDelayHintPs * 1e-12) : tau_est_s;
+
+            // Continuously unwrap the +-1 square-root branch across frequency using tau_ref_s
+            std::vector<Complex> s21_thru(N);
+            for (size_t k = 0; k < N; k++) {
+                Complex t12 = T12_cand[k];
+                const auto &M = M_list[k];
+                Complex s21_c = Complex(1.0, 0.0) / (t12 * M(1, 1));
+                Complex ref = (k == 0)
+                    ? std::polar(1.0, -2.0 * M_PI * freqs[0] * tau_ref_s)
+                    : s21_thru[k - 1] * std::polar(1.0, -2.0 * M_PI * (freqs[k] - freqs[k - 1]) * tau_ref_s);
+                if (std::real(s21_c * std::conj(ref)) < 0.0) {
+                    t12 = -t12;
+                    s21_c = -s21_c;
+                }
+                T12_cand[k] = t12;
+                s21_thru[k] = s21_c;
+            }
+
+            // Global sign alignment against causal reference exp(-j 2 pi f tau_ref_s) (plus optional user flip)
+            Complex proj(0.0, 0.0);
+            for (size_t k = 0; k < N; k++) {
+                proj += s21_thru[k] * std::polar(1.0, 2.0 * M_PI * freqs[k] * tau_ref_s);
+            }
+            bool invert_global = (proj.real() < 0.0);
+            if (m_solrFlipPhase) {
+                invert_global = !invert_global;
+            }
+            if (invert_global) {
+                for (size_t k = 0; k < N; k++) {
+                    T12_cand[k] = -T12_cand[k];
+                    s21_thru[k] = -s21_thru[k];
+                }
+            }
+
+            SolvedThrough solved;
+            solved.port1 = p1;
+            solved.port2 = p2;
+            solved.standard_id = util::randomU64();
+            while (solved.standard_id == 0 || m_calkit.findById(solved.standard_id) != nullptr) {
+                solved.standard_id = util::randomU64();
+            }
+            solved.estimated_delay_ps = tau_est_s * 1e12;
+            solved.used_delay_ps = tau_ref_s * 1e12;
+            solved.touchstone = Touchstone(2);
+            solved.touchstone.setFilename("SOLR/UnknownThrough_P" + std::to_string(p1) + "P" + std::to_string(p2));
+            double min_db = std::numeric_limits<double>::max();
+            double max_db = -std::numeric_limits<double>::max();
+
+            for (size_t k = 0; k < N; k++) {
+                auto &pt = pts[k];
+                Complex t12 = T12_cand[k];
+                Complex t21 = (pt.R[i] * pt.R[j]) / t12;
+                pt.L[i][j] = pt.S[j];
+                pt.L[j][i] = pt.S[i];
+                pt.T[i][j] = t12;
+                pt.T[j][i] = t21;
+
+                Tparam Tt(2);
+                Tt.data = t12 * M_list[k];
+                Sparam St(Tt);
+                Complex s_fwd = 0.5 * (St.get(1, 2) + St.get(2, 1));
+                St.set(1, 2, s_fwd);
+                St.set(2, 1, s_fwd);
+                double mag_db = 20.0 * std::log10(std::max(std::abs(s_fwd), 1e-12));
+                if (mag_db < min_db) min_db = mag_db;
+                if (mag_db > max_db) max_db = mag_db;
+
+                Touchstone::Datapoint dp;
+                dp.frequency = freqs[k];
+                dp.S = {St.get(1, 1), St.get(1, 2), St.get(2, 1), St.get(2, 2)};
+                solved.touchstone.addDatapoint(std::move(dp));
+            }
+            solved.s21_min_db = (N > 0) ? min_db : 0.0;
+            solved.s21_max_db = (N > 0) ? max_db : 0.0;
+            solved_list.push_back(std::move(solved));
+        }
+    }
+
+    m_points = std::move(pts);
+    m_solrThroughs = std::move(solved_list);
+}
+
 void Calibration::compute(CalType type, const std::vector<unsigned int> &ports) {
     if (type == CalType::None) {
         clearComputed();
@@ -872,11 +1073,14 @@ void Calibration::compute(CalType type, const std::vector<unsigned int> &ports) 
     m_ports = ports;
     m_isLog = grid.is_log;
     m_points.clear();
+    m_solrThroughs.clear();
     m_points.reserve(grid.num_points);
 
     double logStart = grid.is_log ? std::log10(grid.f_start) : 0.0;
     double logStop = grid.is_log ? std::log10(grid.f_stop) : 0.0;
 
+    std::vector<double> freqs;
+    freqs.reserve(grid.num_points);
     for (size_t idx = 0; idx < grid.num_points; idx++) {
         double f = grid.f_start;
         if (grid.num_points > 1) {
@@ -890,6 +1094,15 @@ void Calibration::compute(CalType type, const std::vector<unsigned int> &ports) 
             if (idx == 0) f = grid.f_start;
             if (idx == grid.num_points - 1) f = grid.f_stop;
         }
+        freqs.push_back(f);
+    }
+
+    if (type == CalType::SOLR) {
+        computeSOLRAll(freqs);
+        return;
+    }
+
+    for (double f : freqs) {
         switch (type) {
             case CalType::OSL:
                 m_points.push_back(computeOSL(f));
@@ -906,6 +1119,7 @@ void Calibration::compute(CalType type, const std::vector<unsigned int> &ports) 
             case CalType::TRL:
                 m_points.push_back(computeTRL(f));
                 break;
+            case CalType::SOLR:
             case CalType::None:
                 break;
         }
@@ -1078,14 +1292,51 @@ void Calibration::correctSweep2Port(const double *frequencies,
 nlohmann::json Calibration::toJSON() const {
     nlohmann::json j;
     j["format"] = 3;
-    j["type"] = calTypeToString(m_type);
+    // For SOLR (Unknown Through), export standard format-3 "SOLT" with the solved reciprocal
+    // Through embedded as a Touchstone standard so official LibreVNA-GUI loads it natively
+    // with mathematically identical error terms.
+    bool export_solr_as_solt = (m_type == CalType::SOLR && !m_solrThroughs.empty());
+    j["type"] = export_solr_as_solt ? std::string("SOLT") : calTypeToString(m_type);
     j["ports"] = m_ports;
     j["device"] = m_deviceSerial;
     j["version"] = m_version;
-    j["calkit"] = m_calkit.toJSON();
+
+    nlohmann::json calkit_json = m_calkit.toJSON();
+    if (export_solr_as_solt) {
+        if (!calkit_json.contains("standards") || !calkit_json["standards"].is_array()) {
+            calkit_json["standards"] = nlohmann::json::array();
+        }
+        for (const auto &st : m_solrThroughs) {
+            ThroughStandard synth(
+                "SOLR Unknown Through P" + std::to_string(st.port1) + "-P" + std::to_string(st.port2),
+                50.0, 0.0, 0.0, st.standard_id);
+            synth.setTouchstone(st.touchstone);
+            calkit_json["standards"].push_back({
+                {"type", "Through"},
+                {"params", synth.toJSON()},
+            });
+        }
+    }
+    j["calkit"] = std::move(calkit_json);
+
     nlohmann::json meas = nlohmann::json::array();
     for (const auto &m : m_measurements) {
-        meas.push_back(m.toJSON());
+        auto mj = m.toJSON();
+        if (export_solr_as_solt && m.type == MeasType::Through) {
+            for (const auto &st : m_solrThroughs) {
+                if (m.port1 == st.port1 && m.port2 == st.port2) {
+                    mj["data"]["standard"] = st.standard_id;
+                    mj["data"]["reverseStandard"] = false;
+                    break;
+                }
+                if (m.port1 == st.port2 && m.port2 == st.port1) {
+                    mj["data"]["standard"] = st.standard_id;
+                    mj["data"]["reverseStandard"] = true;
+                    break;
+                }
+            }
+        }
+        meas.push_back(std::move(mj));
     }
     j["measurements"] = std::move(meas);
     return j;
@@ -1172,6 +1423,24 @@ nlohmann::json Calibration::infoJSON() const {
         meas.push_back(std::move(entry));
     }
     j["measurements"] = std::move(meas);
+    if (m_type == CalType::SOLR && !m_solrThroughs.empty()) {
+        nlohmann::json solr_arr = nlohmann::json::array();
+        for (const auto &st : m_solrThroughs) {
+            solr_arr.push_back({
+                {"port1", st.port1},
+                {"port2", st.port2},
+                {"estimated_delay_ps", st.estimated_delay_ps},
+                {"used_delay_ps", st.used_delay_ps},
+                {"s21_min_db", st.s21_min_db},
+                {"s21_max_db", st.s21_max_db},
+            });
+        }
+        j["solr"] = {
+            {"delay_hint_ps", m_solrDelayHintPs},
+            {"flip_phase", m_solrFlipPhase},
+            {"throughs", std::move(solr_arr)},
+        };
+    }
     return j;
 }
 

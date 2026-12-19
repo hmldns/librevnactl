@@ -13,15 +13,17 @@ import numpy as np
 import pytest
 
 from librevnactl import touchstone
+from librevnactl.cli import build_parser
 from librevnactl.config import AppConfig, CalibrationConfig, SweepConfig, load_config
 from librevnactl.control import WRITES
-from librevnactl.demo import DemoLibreVNA, _synthetic_dut
+from librevnactl.demo import DemoLibreVNA, _error_box, _synthetic_dut
+from librevnactl.driver import RawSweep
 from librevnactl.errors import ControlError
 from librevnactl.hub import Hub
 from librevnactl.identity import Identity
 from librevnactl.ipc import Client, Endpoint, Service
-from librevnactl.library import Library
-from librevnactl.mathlib import as_complex
+from librevnactl.library import Library, extract_cal_metadata
+from librevnactl.mathlib import NativeCalibration, as_complex
 from librevnactl.session import SessionStore
 from librevnactl.web import WebConfig, WebServer
 from librevnactl.worker import DeviceWorker
@@ -432,3 +434,144 @@ def test_touchstone_default_filename():
         == "lna1_baseline_20261216-180522_100k-6G_201pt.s1p"
     )
     assert touchstone.sanitize_dut_name("  ../bad/name!  ") == "bad-name"
+
+
+def test_solr_unknown_through_end_to_end_and_format3_interop(tmp_path: Path):
+    """SOLR (Ferrero-Pisani Unknown Through) recovers DUT accurately with an unknown lossy/mismatched
+    reciprocal through and exports a LibreVNA-GUI format-3 compatible SOLT .cal file."""
+
+    class _UnknownThruDemoVNA(DemoLibreVNA):
+        """8-term error box + completely unknown lossy, mismatched, asymmetric ~280 ps through."""
+
+        def _generate(self, settings, *, on_progress=None, abort_check=None):
+            freqs = np.linspace(settings.f_start, settings.f_stop, settings.points, dtype=np.float64)
+            if self.fixture == "thru":
+                tau = 280e-12
+                gamma = np.exp(-1j * 2 * np.pi * freqs * tau) * np.exp(-0.34 - 0.08 * (freqs / 6e9))
+                s11 = 0.16 * np.exp(1j * (0.4 - 1.1 * (freqs / 6e9)))
+                s22 = 0.11 * np.exp(1j * (-0.7 + 0.9 * (freqs / 6e9)))
+                s21 = gamma
+                s12 = gamma.copy()  # reciprocal (S21 == S12)
+            else:
+                s11, s21, s12, s22 = _synthetic_dut(freqs, self.fixture)
+
+            # Physical 8-term port error model (e22 == e22p, e11 == e11p, (e10*e32)*(e23*e01) == (e10*e01)*(e23*e32)) + crosstalk
+            e00, e11, e10e01, _e22, e10e32, e30, e33, e22p, e23e32, _e11p, _e23e01, e03 = _error_box(freqs)
+            e23e01 = (e10e01 * e23e32) / e10e32
+            delta = s11 * s22 - s12 * s21
+            denom = 1.0 - e11 * s11 - e22p * s22 + e11 * e22p * delta
+            m11 = e00 + e10e01 * (s11 - e22p * delta) / denom
+            m21 = e30 + e10e32 * s21 / denom
+            m22 = e33 + e23e32 * (s22 - e11 * delta) / denom
+            m12 = e03 + e23e01 * s12 / denom
+            return RawSweep(
+                frequencies_hz=np.ascontiguousarray(freqs, dtype=np.float64),
+                s11=np.ascontiguousarray(m11, dtype=np.complex128),
+                s21=np.ascontiguousarray(m21, dtype=np.complex128),
+                s12=np.ascontiguousarray(m12, dtype=np.complex128),
+                s22=np.ascontiguousarray(m22, dtype=np.complex128),
+                duration_s=0.01,
+                power_dbm=settings.power_dbm,
+                excited_ports=settings.excited_ports,
+            )
+
+    ident = Identity(location="demo", serial="DEMO-SOLR")
+    ep = Endpoint(ident, tmp_path)
+    lib = Library(tmp_path / "presets", tmp_path / "cals", tmp_path / "calkits")
+    cfg = AppConfig(sweep=SweepConfig(start_hz=5_600_000_000, stop_hz=6_000_000_000, points=51))
+    worker = DeviceWorker(
+        ident, app_config=cfg,
+        factory=lambda **kw: _UnknownThruDemoVNA(**kw, noise_std=0.0),
+        library=lib,
+    )
+    hub = Hub(worker.store, lib, worker.submit, pipeline=worker.pipeline)
+    svc = Service(ep, hub, worker.store).start()
+    worker.start()
+    try:
+        client = Client(ep, actor="solr-test", writes=WRITES)
+        _wait_connected(client)
+
+        for fix, mtype, extra in [
+            ("open", "Open", {"port": 1}),
+            ("short", "Short", {"port": 1}),
+            ("load", "Load", {"port": 1}),
+            ("open", "Open", {"port": 2}),
+            ("short", "Short", {"port": 2}),
+            ("load", "Load", {"port": 2}),
+            ("thru", "Through", {"port1": 1, "port2": 2}),
+            ("isolation", "Isolation", {}),
+        ]:
+            client.request("demo_fixture", {"fixture": fix})
+            client.request("cal_measure", {"type": mtype, "sweeps": 1, **extra})
+
+        # Naive SOLT assumes ideal 0 ps lossless through -> badly wrong on this unknown adapter
+        client.request("cal_compute", {"type": "SOLT", "ports": [1, 2]})
+        client.request("demo_fixture", {"fixture": "dut"})
+        sw_solt = client.request("sweep", {})
+        f = np.asarray(sw_solt["frequencies_hz"], dtype=float)
+        t11, t21, t12, t22 = _synthetic_dut(f, "dut")
+        assert np.max(np.abs(as_complex(sw_solt["s21"]) - t21)) > 0.4
+
+        # SOLR solves the unknown reciprocal through automatically with zero user hint!
+        cal_res = client.request("cal_compute", {"type": "SOLR", "ports": [1, 2], "setup": "unknown adapter"})
+        assert cal_res["enabled"] is True and cal_res["active"] is True
+        assert cal_res["type"] == "SOLR"
+        assert cal_res["params"]["method"] == "SOLR"
+        thrus = cal_res["info"]["solr"]["throughs"]
+        assert len(thrus) == 1
+        assert abs(thrus[0]["estimated_delay_ps"] - 280.0) < 2.0
+        assert -4.5 < thrus[0]["s21_min_db"] <= thrus[0]["s21_max_db"] < -3.0
+
+        sw_solr = client.request("sweep", {})
+        assert sw_solr["cal_interpolation"] == "exact"
+        assert np.max(np.abs(as_complex(sw_solr["s11"]) - t11)) < 1e-7
+        assert np.max(np.abs(as_complex(sw_solr["s21"]) - t21)) < 1e-7
+        assert np.max(np.abs(as_complex(sw_solr["s12"]) - t12)) < 1e-7
+        assert np.max(np.abs(as_complex(sw_solr["s22"]) - t22)) < 1e-7
+
+        # Save to .cal -> format-3 LibreVNA-GUI compatible "SOLT" with synthesized Touchstone Through
+        saved = client.request("cal_save", {"name": "demo_solr", "replace": True})
+        saved_text = Path(saved["saved"]).read_text(encoding="utf-8")
+        cal_json = json.loads(saved_text)
+        assert cal_json["format"] == 3
+        assert cal_json["type"] == "SOLT"
+        assert any(
+            st.get("type") == "Through"
+            and "SOLR Unknown Through" in st.get("params", {}).get("name", "")
+            and "touchstone" in st.get("params", {})
+            for st in cal_json["calkit"].get("standards", [])
+        )
+        setup_meta, params_meta = extract_cal_metadata(cal_json)
+        assert setup_meta == "unknown adapter"
+        assert params_meta["method"] == "SOLR"
+        assert abs(params_meta["solr"]["throughs"][0]["estimated_delay_ps"] - 280.0) < 2.0
+
+        # Reload in a fresh NativeCalibration and via daemon cal_load -> identical exact correction!
+        fresh = NativeCalibration()
+        fresh_info = fresh.from_json(saved_text)
+        assert fresh_info["active"] is True and fresh_info["type"] == "SOLT"
+
+        client.request("cal_clear")
+        loaded = client.request("cal_load", {"path": saved["saved"], "adopt_sweep": False})
+        assert loaded["active"] is True and loaded["params"]["method"] == "SOLR"
+        sw_reloaded = client.request("sweep", {})
+        assert np.max(np.abs(as_complex(sw_reloaded["s11"]) - t11)) < 1e-7
+        assert np.max(np.abs(as_complex(sw_reloaded["s21"]) - t21)) < 1e-7
+        assert np.max(np.abs(as_complex(sw_reloaded["s12"]) - t12)) < 1e-7
+        assert np.max(np.abs(as_complex(sw_reloaded["s22"]) - t22)) < 1e-7
+
+        # Optional delay hint + flip_phase=True flips transmission phase by 180° while leaving S11/S22 invariant
+        client.request("cal_compute", {"type": "SOLR", "ports": [1, 2], "thru_delay": "280ps", "flip_phase": True})
+        sw_flip = client.request("sweep", {})
+        assert np.max(np.abs(as_complex(sw_flip["s11"]) - t11)) < 1e-7
+        assert np.max(np.abs(as_complex(sw_flip["s22"]) - t22)) < 1e-7
+        assert np.max(np.abs(as_complex(sw_flip["s21"]) + t21)) < 1e-7
+        assert np.max(np.abs(as_complex(sw_flip["s12"]) + t12)) < 1e-7
+
+        # CLI argument parser supports SOLR options cleanly
+        ns = build_parser().parse_args(["cal", "compute", "SOLR", "--thru-delay", "280ps", "--flip-phase"])
+        assert ns.type == "SOLR" and ns.thru_delay == "280ps" and ns.flip_phase is True
+    finally:
+        worker.stop()
+        worker.join()
+        svc.close()

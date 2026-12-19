@@ -26,7 +26,7 @@
     ["Open · Port 2", "Open", { port: 2 }],
     ["Short · Port 2", "Short", { port: 2 }],
     ["Load · Port 2", "Load", { port: 2 }],
-    ["Through · Port 1 ↔ Port 2", "Through", { port1: 1, port2: 2 }],
+    ["Through · Port 1 ↔ Port 2 (SOLT/SOLR)", "Through", { port1: 1, port2: 2 }],
     ["Isolation (optional · loads on P1 & P2)", "Isolation", {}],
     ["Reflect · Port 1 (TRL)", "Reflect", { port: 1 }],
     ["Reflect · Port 2 (TRL)", "Reflect", { port: 2 }],
@@ -1737,6 +1737,13 @@
       const pm = Object.entries(cparams.librecal.port_map || {}).map(([k, v]) => `${k.toUpperCase()}→${v}`).join(",");
       pBits.push(`LibreCAL(${cparams.librecal.coeff_set || "FACTORY"} ${pm} ${cparams.librecal.temperature_c ?? "?"}°C)`);
     }
+    if (cparams.solr?.throughs?.length) {
+      const t0 = cparams.solr.throughs[0];
+      pBits.push(
+        `SOLR(thru ~${Number(t0.estimated_delay_ps).toFixed(1)}ps, ` +
+        `S21 ${Number(t0.s21_min_db).toFixed(1)}..${Number(t0.s21_max_db).toFixed(1)}dB)`
+      );
+    }
     $("cm-details").textContent =
       `Current setup: ${setupName || "(none — rename below to save in .cal metadata)"}\n` +
       `Active file:   ${activeSrc || "(unsaved / none)"}\n` +
@@ -1771,7 +1778,7 @@
     const keys = [["1-4/Tab", "tabs"], ["↑↓/jk", "select"]];
     if (app.calTab === "load") keys.push(["Enter/l", "load"], ["a", "adopt"], ["u", "upload"], ["d", "delete"], ["r", "refresh"]);
     else if (app.calTab === "librecal") keys.push(["g", "auto-cal"], ["D", "detect"], ["e", "new setup"], ["u", "UI grid"], ["r", "refresh"]);
-    else if (app.calTab === "calibrate") keys.push(["Enter/m", "measure"], ["s", "SOLT"], ["o/O", "OSL1/2"], ["n", "Thru"], ["T", "TRL"]);
+    else if (app.calTab === "calibrate") keys.push(["Enter/m", "measure"], ["s", "SOLT"], ["U", "SOLR"], ["o/O", "OSL1/2"], ["n", "Thru"], ["T", "TRL"]);
     else keys.push(["e", "rename setup"], ["w", "save .cal"], ["Enter", "load kit"]);
     keys.push(["t", "on/off"], ["x", "clear"], ["Esc", "close"]);
     $("cm-keybar").replaceChildren(...keys.map(([k, desc]) => {
@@ -1796,6 +1803,27 @@
       return;
     }
     await runCalOp("cal_delete", { name: entry.name }, `Deleted ${entry.name}.cal.`, { refresh: true });
+  }
+
+  async function computeSolrFromModal() {
+    if (app.calBusy) return;
+    app.calBusy = true;
+    calMsg("Running SOLR (Unknown Through)…");
+    try {
+      const res = await op("cal_compute", { type: "SOLR", ports: [1, 2] }, { quiet: true });
+      const t0 = res?.info?.solr?.throughs?.[0];
+      const msg = t0
+        ? `SOLR active — unknown thru est. ${Number(t0.estimated_delay_ps).toFixed(1)} ps, S21 ${Number(t0.s21_min_db).toFixed(2)}..${Number(t0.s21_max_db).toFixed(2)} dB.`
+        : "Computed SOLR (Unknown Through) 1+2.";
+      calMsg(msg);
+      toast(msg);
+      renderCalModal();
+    } catch (err) {
+      calMsg(err.message, true);
+      toast(`SOLR: ${err.message}`, true);
+    } finally {
+      app.calBusy = false;
+    }
   }
 
   async function measureSelectedStep() {
@@ -2141,6 +2169,7 @@
       } else if (app.calTab === "calibrate") {
         if (e.key === "Enter" || e.key === "m") { e.preventDefault(); measureSelectedStep(); }
         else if (e.key === "s") { e.preventDefault(); runCalOp("cal_compute", { type: "SOLT", ports: [1, 2] }, "Computed SOLT 1+2."); }
+        else if (e.key === "U") { e.preventDefault(); computeSolrFromModal(); }
         else if (e.key === "o") { e.preventDefault(); runCalOp("cal_compute", { type: "OSL", ports: [1] }, "Computed OSL P1."); }
         else if (e.key === "O") { e.preventDefault(); runCalOp("cal_compute", { type: "OSL", ports: [2] }, "Computed OSL P2."); }
         else if (e.key === "n") { e.preventDefault(); runCalOp("cal_compute", { type: "ThroughNormalization", ports: [1, 2] }, "Computed Thru Norm."); }
@@ -2321,6 +2350,7 @@
   };
   $("cm-measure-btn").onclick = measureSelectedStep;
   $("cm-comp-solt").onclick = () => runCalOp("cal_compute", { type: "SOLT", ports: [1, 2] }, "Computed SOLT 1+2.");
+  $("cm-comp-solr").onclick = computeSolrFromModal;
   $("cm-comp-osl1").onclick = () => runCalOp("cal_compute", { type: "OSL", ports: [1] }, "Computed OSL P1.");
   $("cm-comp-osl2").onclick = () => runCalOp("cal_compute", { type: "OSL", ports: [2] }, "Computed OSL P2.");
   $("cm-comp-thru").onclick = () => runCalOp("cal_compute", { type: "ThroughNormalization", ports: [1, 2] }, "Computed Thru Norm.");

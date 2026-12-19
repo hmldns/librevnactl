@@ -128,6 +128,25 @@ def test_tui_pilot_keys_unit_tiles_and_cal_wizard(tmp_path: Path):
             assert len(cal_info["info"]["measurements"]) == 1
             assert cal_info["info"]["measurements"][0]["type"] == "Open"
 
+            # Measure clean OSL + Through standards and compute SOLR (Unknown Through) via 'U' hotkey!
+            for fix, mtype, extra in [
+                ("open", "Open", {"port": 1}),
+                ("short", "Short", {"port": 1}),
+                ("load", "Load", {"port": 1}),
+                ("open", "Open", {"port": 2}),
+                ("short", "Short", {"port": 2}),
+                ("load", "Load", {"port": 2}),
+                ("thru", "Through", {"port1": 1, "port2": 2}),
+            ]:
+                client.request("demo_fixture", {"fixture": fix})
+                client.request("cal_measure", {"type": mtype, "sweeps": 1, **extra})
+            client.request("demo_fixture", {"fixture": "dut"})
+            await pilot.press("U")
+            await pilot.pause(0.45)
+            cal_info = client.request("cal_info")
+            assert cal_info["active"] is True and cal_info["type"] == "SOLR"
+            assert "SOLR active" in str(app.screen.query_one("#cal-msg").render())
+
             # Switch to '4 Save & Kit' tab via '4', verify button fit, then Tab wraps back to 'load'
             await pilot.press("4")
             assert app.screen.active_tab == "save"
@@ -541,6 +560,7 @@ def test_tui_pilot_librecal_auto_calibration_and_setup_name(tmp_path: Path):
 
             # Verify literal hotkey brackets are NOT eaten by Rich markup & progress widget exists
             assert app.screen.query_one("#btn-lc-run").label.plain == "[g] Auto-Cal"
+            assert app.screen.query_one("#btn-solr").label.plain == "[U] SOLR"
             assert app.screen.query_one("#btn-close").label.plain == "[q] Close"
             assert app.screen.query_one("#cal-lc-progress") is not None
 

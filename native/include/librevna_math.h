@@ -67,7 +67,11 @@ LVNA_API int lvna_cal_set_isolation_2port(lvna_cal_t *cal,
                                           const double *s12_re_im,
                                           size_t count);
 
-// Compute calibration error terms for type ("OSL", "SOLT", "ThroughNormalization", "TRL", "None")
+// Optional Unknown Through (SOLR) options: approximate delay hint in picoseconds (0 = auto-estimate)
+// and global 180-deg phase branch flip (0 = automatic, 1 = invert sign).
+LVNA_API int lvna_cal_set_solr_options(lvna_cal_t *cal, double delay_hint_ps, int flip_phase);
+
+// Compute calibration error terms for type ("OSL", "SOLT", "SOLR", "ThroughNormalization", "TRL", "None")
 // ports array contains 1-indexed port numbers (e.g. {1} or {1, 2})
 LVNA_API int lvna_cal_compute(lvna_cal_t *cal,
                               const char *cal_type,

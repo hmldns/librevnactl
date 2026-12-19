@@ -100,6 +100,8 @@ def _lib() -> ctypes.CDLL:
         ]
         lib.lvna_cal_set_isolation_2port.restype = ctypes.c_int
 
+        lib.lvna_cal_set_solr_options.argtypes = [c_vp, ctypes.c_double, ctypes.c_int]
+        lib.lvna_cal_set_solr_options.restype = ctypes.c_int
         lib.lvna_cal_compute.argtypes = [c_vp, ctypes.c_char_p, c_up, ctypes.c_size_t]
         lib.lvna_cal_compute.restype = ctypes.c_int
         lib.lvna_cal_info_json.argtypes = [c_vp]
@@ -293,9 +295,26 @@ class NativeCalibration:
             if rc != 0:
                 raise ControlError("calibration_error", _last_error())
 
-    def compute(self, cal_type: str, ports: list[int] | tuple[int, ...]) -> dict:
+    def set_solr_options(self, *, thru_delay_ps: float = 0.0, flip_phase: bool = False) -> None:
+        with self._lock:
+            rc = _lib().lvna_cal_set_solr_options(self._handle, float(thru_delay_ps), 1 if flip_phase else 0)
+            if rc != 0:
+                raise ControlError("calibration_error", _last_error())
+
+    def compute(
+        self,
+        cal_type: str,
+        ports: list[int] | tuple[int, ...],
+        *,
+        thru_delay_ps: float = 0.0,
+        flip_phase: bool = False,
+    ) -> dict:
         port_arr = (ctypes.c_uint * len(ports))(*[int(p) for p in ports])
         with self._lock:
+            if cal_type.upper() in ("SOLR", "UNKNOWNTHROUGH", "UNKNOWN_THROUGH"):
+                rc_opt = _lib().lvna_cal_set_solr_options(self._handle, float(thru_delay_ps), 1 if flip_phase else 0)
+                if rc_opt != 0:
+                    raise ControlError("calibration_error", _last_error())
             rc = _lib().lvna_cal_compute(self._handle, cal_type.encode("utf-8"), port_arr, len(ports))
             if rc != 0:
                 raise ControlError("calibration_error", _last_error())

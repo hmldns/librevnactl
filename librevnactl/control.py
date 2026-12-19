@@ -82,7 +82,7 @@ def sweep_snapshot(settings: dict) -> dict:
     }
 
 CAL_MEAS_TYPES = ("Open", "Short", "Load", "SlidingLoad", "Reflect", "Through", "Line", "Isolation")
-CAL_TYPES = ("OSL", "SOLT", "SOLTwithoutRxMatch", "ThroughNormalization", "TRL", "None")
+CAL_TYPES = ("OSL", "SOLT", "SOLR", "SOLTwithoutRxMatch", "ThroughNormalization", "TRL", "None")
 MAX_MEMORIES = 24
 MAX_SEGMENTED_POINTS = 50_000
 
@@ -95,7 +95,7 @@ OPERATIONS: dict[str, Op] = {
     "preset_apply": _op(("name",), control=True, write=True),
     "apply_config": _op(("path",), control=True, write=True),
     "cal_measure": _op(("type", "port", "port1", "port2", "sweeps", "standard_id", "append", "reverse_standard"), control=True),
-    "cal_compute": _op(("type", "ports", "setup"), control=True),
+    "cal_compute": _op(("type", "ports", "setup", "thru_delay", "flip_phase"), control=True),
     "cal_load": _op(("name", "path", "adopt_sweep"), control=True, write=True),
     "cal_load_json": _op(("json", "source", "adopt_sweep"), control=True, write=True),
     "cal_save": _op(("name", "path", "replace", "setup"), control=True),
@@ -206,7 +206,7 @@ def validate_request(operation: str, params) -> None:
     _number(params, "sweeps", 1, 32, integer=True)
     for bname in ("log_sweep", "suppress_peaks", "fixed_power", "harmonic", "raw", "enabled",
                   "running", "replace", "append", "reverse_standard", "reset",
-                  "allow_unstable_temp", "include_isolation", "save", "save_file"):
+                  "allow_unstable_temp", "include_isolation", "save", "save_file", "flip_phase"):
         if bname in spec.params:
             _bool(params, bname)
     if "setup" in spec.params and params.get("setup") is not None:
@@ -249,6 +249,13 @@ def validate_request(operation: str, params) -> None:
         ports = params.get("ports")
         if ports is not None and (not isinstance(ports, list) or any(p not in (1, 2) for p in ports)):
             raise ControlError("invalid_argument", "ports must be a subset of [1, 2]")
+        if params.get("thru_delay") is not None:
+            try:
+                delay_s = parse_time_s(params["thru_delay"])
+            except ValueError as exc:
+                raise ControlError("invalid_argument", f"thru_delay: {exc}") from exc
+            if not (-1e-6 <= delay_s <= 1e-6):
+                raise ControlError("invalid_argument", "thru_delay must be within ±1 us")
     if operation == "cal_enable" and type(params.get("enabled")) is not bool:
         raise ControlError("invalid_argument", "enabled must be true or false")
     if operation == "cal_setup" and params.get("setup") is None:
@@ -1088,10 +1095,19 @@ class Controller:
             if params.get("setup") is not None:
                 self.pipeline.rename_cal_setup(params["setup"])
             ports = params.get("ports") or list(self.store.settings.get("excited_ports", [1, 2]))
-            info = self.pipeline.cal.compute(params["type"], ports)
+            thru_delay_ps = parse_time_s(params["thru_delay"]) * 1e12 if params.get("thru_delay") is not None else 0.0
+            flip_phase = bool(params.get("flip_phase", False))
+            info = self.pipeline.cal.compute(
+                params["type"], ports, thru_delay_ps=thru_delay_ps, flip_phase=flip_phase,
+            )
             self.pipeline.cal_source = None
             self.pipeline.cal_enabled = bool(info.get("active"))
-            self.pipeline.cal_params = build_cal_params(self.store.settings, source="manual")
+            cal_params = build_cal_params(self.store.settings, source="manual")
+            if params["type"] == "SOLR":
+                cal_params["method"] = "SOLR"
+                if info.get("solr"):
+                    cal_params["solr"] = info["solr"]
+            self.pipeline.cal_params = cal_params
             self.store.update_calibration(self.pipeline.cal_state())
             self._persist_state(save_cal_blob=True)
             return self.store.calibration
