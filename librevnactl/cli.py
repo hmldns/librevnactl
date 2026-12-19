@@ -17,7 +17,7 @@ import webbrowser
 
 import numpy as np
 
-from . import __version__, mathlib, permissions, touchstone
+from . import __version__, mathlib, permissions, skills, touchstone
 from .config import AppConfig, load_config
 from .control import CAL_MEAS_TYPES, CAL_TYPES, WRITES, Controller, ProcessingPipeline
 from .demo import make_demo_pair
@@ -572,6 +572,19 @@ def build_parser() -> argparse.ArgumentParser:
         pp = jf(perm_sub.add_parser(name))
         pp.add_argument("--user")
 
+    sk = sub.add_parser("skill", help="install or inspect the librevnactl Agent Skill (Codex, Claude, Gemini, Pi, Hermes)")
+    sk_sub = sk.add_subparsers(dest="skill_command", required=True)
+    jf(sk_sub.add_parser("show", help="print packaged SKILL.md"))
+    jf(sk_sub.add_parser("status", help="show installation status across agent harnesses"))
+    sk_inst = jf(sk_sub.add_parser("install", help="install ~/.agents/skills/librevnactl and link agent harnesses"))
+    sk_inst.add_argument(
+        "--targets",
+        help=f"comma-separated agent targets to link ({', '.join(skills.TARGET_NAMES)}); default: auto-detect installed agents",
+    )
+    sk_inst.add_argument("--all", dest="all_targets", action="store_true", help="link all supported agent skill directories")
+    sk_inst.add_argument("--force", action="store_true", help="replace conflicting existing files or symlinks")
+    jf(sk_sub.add_parser("uninstall", help="remove installed librevnactl skill and symlinks"))
+
     return p
 
 
@@ -760,6 +773,45 @@ def _dispatch(args) -> int:
                 print(f"# /etc/udev/rules.d/{rule.filename}\n{rule.text}", end="")
         else:
             show(permissions.install_rule(rule), args.json)
+        return 0
+
+    if cmd == "skill":
+        sc = args.skill_command
+        if sc == "show":
+            text = skills.packaged_skill_text()
+            if args.json:
+                show({"skill": skills.SKILL_NAME, "content": text}, True)
+            else:
+                print(text, end="")
+        elif sc == "status":
+            res = skills.skill_status()
+            if args.json:
+                show(res, True)
+            else:
+                state = "installed (up to date)" if res["up_to_date"] else ("installed (outdated)" if res["installed"] else "not installed")
+                print(f"Skill:     {res['skill']} ({state})")
+                print(f"Canonical: {res['canonical']}")
+                for t in res["targets"]:
+                    mark = "linked" if t["linked"] else ("not linked" if t["detected"] else "agent not detected")
+                    print(f"  {t['agent']:12s} {mark:20s} {t['path']}")
+        elif sc == "install":
+            targets = [t.strip().lower() for t in args.targets.split(",") if t.strip()] if args.targets else None
+            res = skills.install_skill(targets=targets, all_targets=bool(args.all_targets), force=bool(args.force))
+            if args.json:
+                show(res, True)
+            else:
+                print(f"Canonical ({res['canonical_status']}): {res['skill_md']}")
+                for t in res["targets"]:
+                    if t["status"] != "skipped":
+                        print(f"  {t['agent']:12s} {t['status']:10s} {t['path']} -> {t['target']}")
+        else:
+            res = skills.uninstall_skill()
+            if args.json:
+                show(res, True)
+            else:
+                print(f"Removed canonical: {res['removed_canonical']} ({res['canonical']})")
+                for p in res["removed_links"]:
+                    print(f"  removed link: {p}")
         return 0
 
     if cmd == "session":

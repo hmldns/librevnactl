@@ -33,7 +33,7 @@ dev = ["pytest>=8,<10", "ruff>=0.11,<1"]
 include = ["librevnactl*"]
 
 [tool.setuptools.package-data]
-librevnactl = ["data/*.rules.in", "web/*"]
+librevnactl = ["data/*.rules.in", "data/skills/librevnactl/*", "web/*"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

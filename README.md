@@ -34,6 +34,7 @@ Requires Linux, Python 3.11+, a C++17 compiler (`g++`/`clang++`), and `libusb-1.
 make dev                         # create .venv and compile C++17 math library
 make check                       # run C++17 math tests, pytest suite, and ruff lint
 make install                     # install `librevnactl` onto PATH (~/.local/bin) via uv tool
+make skill-install               # install Agent Skill (~/.agents/skills/librevnactl + Codex/Claude/Gemini/Pi/Hermes)
 
 librevnactl devices              # passively detect LibreVNA (shows if LibreVNA-GUI holds it)
 librevnactl --demo tui           # synthetic 2-port LibreVNA with realistic 12-term error box

@@ -5,7 +5,7 @@ BIN ?= $(HOME)/.local/bin/librevnactl
 UNIT_DIR ?= $(HOME)/.config/systemd/user
 DEVICE ?= $(shell $(BIN) devices --json 2>/dev/null | python3 -c 'import json,sys; c=[d["location"] for d in json.load(sys.stdin) if d["candidate"]]; print(c[0] if len(c)==1 else "")' 2>/dev/null)
 
-.PHONY: help install uninstall dev native-test test lint check demo permissions service-install service-uninstall
+.PHONY: help install uninstall dev native-test test lint check demo permissions skill-install skill-uninstall service-install service-uninstall
 
 help:
 	@echo "make install            install librevnactl + C++17 math lib to ~/.local/bin (uv tool)"
@@ -15,6 +15,8 @@ help:
 	@echo "make check              run C++17 tests, pytest suite and ruff lint"
 	@echo "make demo               run demo daemon + web UI (no hardware)"
 	@echo "make permissions        install persistent udev rule for LibreVNA USB access (sudo)"
+	@echo "make skill-install      install Agent Skill to ~/.agents/skills and link Codex/Claude/Gemini/Pi/Hermes"
+	@echo "make skill-uninstall    remove installed Agent Skill and symlinks"
 	@echo "make service-install    install systemd user service (DEVICE=1-8)"
 	@echo "make service-uninstall  stop and remove systemd user service"
 
@@ -47,6 +49,12 @@ demo:
 
 permissions:
 	sudo $(BIN) permissions install --user $(USER)
+
+skill-install:
+	$(BIN) skill install
+
+skill-uninstall:
+	$(BIN) skill uninstall
 
 service-install:
 	@test -x $(BIN) || { echo "run make install first" >&2; exit 1; }
